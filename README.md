@@ -1,6 +1,6 @@
 # etfmm — MiniQMT 单腿 ETF 做市运行时
 
-`etfmm` 2.3.0 是一个 JoinQuant 风格的 Tick 事件引擎，加上 MiniQMT（迅投 `xtquant`）行情与委托适配层，用来在本地运行单腿 ETF 做市策略。默认标的为 159981.SZ，策略实现在 `src/etfmm/strategy_nohedge.py`（`CODE_VERSION=159981_NO_HEDGE_QMT_V12_UNCAPPED_EXIT`）。
+`etfmm` 是一个 JoinQuant 风格的 Tick 事件引擎，加上 MiniQMT（迅投 `xtquant`）行情与委托适配层，用来在本地运行单腿 ETF 做市策略。默认标的为 159981.SZ，策略实现在 `src/etfmm/strategy_nohedge.py`（`CODE_VERSION=159981_NO_HEDGE_QMT_V12_UNCAPPED_EXIT`）。
 
 运行时由四块组成：
 

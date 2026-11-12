@@ -2,13 +2,13 @@
 
 from __future__ import annotations
 
+import tomllib
 from importlib import metadata
 
 import pytest
 from pydantic import ValidationError
 
-import etfmm
-from etfmm.settings import RuntimeSettings, Settings
+from etfmm.settings import PROJECT_ROOT, RuntimeSettings, Settings
 
 
 def test_default_settings_load() -> None:
@@ -23,9 +23,13 @@ def test_default_settings_load() -> None:
     assert settings.runtime.strategy_module.is_file()
 
 
-def test_package_version_matches_metadata() -> None:
-    """验证包内版本号与 pyproject.toml 的打包元数据一致。"""
-    assert metadata.version("etfmm") == etfmm.__version__
+def test_installed_version_matches_pyproject() -> None:
+    """验证安装元数据的版本与 pyproject.toml 一致。"""
+    pyproject = tomllib.loads(
+        (PROJECT_ROOT / "pyproject.toml").read_text(encoding="utf-8")
+    )
+
+    assert metadata.version("etfmm") == pyproject["project"]["version"]
 
 
 def test_output_dir_follows_log_dir(tmp_path) -> None:
