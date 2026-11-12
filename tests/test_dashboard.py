@@ -29,6 +29,8 @@ def test_dashboard_serves_page_assets_and_snapshot() -> None:
             html = response.read().decode("utf-8")
         with urlopen(f"{server.url}assets/dashboard.js", timeout=3) as response:
             script = response.read().decode("utf-8")
+        with urlopen(f"{server.url}assets/dashboard.css", timeout=3) as response:
+            stylesheet = response.read().decode("utf-8")
     finally:
         server.stop()
 
@@ -36,6 +38,8 @@ def test_dashboard_serves_page_assets_and_snapshot() -> None:
     assert payload["dashboard_refresh_seconds"] == 1.0
     assert "PnL 监控台" in html
     assert "poll" in script
+    assert "--rise: #c53d34" in stylesheet
+    assert "--fall: #087b69" in stylesheet
 
 
 def test_dashboard_stop_releases_server() -> None:
