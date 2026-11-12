@@ -50,7 +50,7 @@ tests/                          CLI / 配置 / 监控台冒烟测试
 
 ## 快速开始
 
-需要 Python 3.11 或更高版本，依赖与虚拟环境由 `uv` 管理：
+需要 Python 3.13 或更高版本，依赖与虚拟环境由 `uv` 管理：
 
 ```powershell
 uv sync --dev
@@ -69,6 +69,7 @@ uv run ruff format --check .
 | `replay` | 本地 Tick 文件 | 模拟 | 需 `--data-dir`；支持 `.parquet` / `.csv` / `.jsonl` |
 | `qmt-paper` | QMT | 模拟 | 本地模拟账户，使用 `--capital` 作为初始权益 |
 | `qmt-nohedge` | QMT | 模拟 | 单腿做市主入口，无需 PCF |
+| `account-monitor` | QMT | 只读真实账户 | 自动打开监控页，不下单、不撤单 |
 | `qmt-nohedge-live` | QMT | 实盘 | 提交 ETF 股票委托，需确认口令 |
 | `qmt-live` | QMT | 实盘 | 股票 + 期货委托 |
 | `check` | QMT | — | 检查 xtdata 连接与 ETF Tick 可用性，输出 JSON |
@@ -82,6 +83,7 @@ uv run ruff format --check .
 | `--config` | 追加一份 YAML 配置（低于 `settings.local.yaml`、高于 `settings.yaml`） |
 | `--strategy` | 替换 JoinQuant 兼容策略模块路径 |
 | `--capital` | 模拟账户初始资金，或实盘上报权益 |
+| `--output` | 结果文件目录；缺省与日志目录 `runtime.log_dir` 相同 |
 | `--execution-mode` | 模拟撮合模式：`queue` / `touch` / `immediate` |
 | `--duration-seconds` | 运行指定秒数后停止；缺省运行到 `runtime.stop_at` |
 | `--stop-at` | 本地停止时间，`HH:MM` 或 `HH:MM:SS` |
@@ -218,7 +220,7 @@ qmt:
 
 ## PnL 监控台
 
-`qmt-nohedge`、`qmt-nohedge-live` 与 `qmt-paper`、`qmt-live` 默认启动本地监控页，启动日志输出 `DASHBOARD_READY` 与地址：
+`qmt-nohedge`、`qmt-nohedge-live` 与 `qmt-paper`、`qmt-live` 默认启动本地监控页，并在交易开始后自动用系统默认浏览器打开页面。启动日志输出 `DASHBOARD_READY` 与地址：
 
 ```text
 http://127.0.0.1:8765/
@@ -233,18 +235,26 @@ http://127.0.0.1:8765/
 | `GET /api/snapshot` | 引擎快照 JSON |
 | `GET /api/health` | `{"ok": true}` |
 
-服务在后台线程运行，端口占用或静态资源异常只记 `DASHBOARD_START_FAILED`，不会中止交易。临时改端口用 `--dashboard-port`，关闭页面用 `--no-dashboard`。
+服务在后台线程运行，端口占用或静态资源异常只记 `DASHBOARD_START_FAILED`，不会中止交易。临时改端口用 `--dashboard-port`，关闭页面用 `--no-dashboard`；如需保留页面但不自动开浏览器，将 `dashboard.open_browser` 设为 `false`。
+
+只看真实账户、不启动交易时使用：
+
+```powershell
+etfmm account-monitor
+```
+
+该入口只查询真实 QMT 账户的权益、持仓、委托和成交并刷新页面。运行层会强制拦截 `order`、`order_target` 与 `cancel_order`，不会向券商提交委托。
 
 ## 运行输出
 
 - 日志：控制台同步输出，并追加写入 `runtime.log_dir`（默认 `.logs/strategy_log.txt`）。
-- 结果：写入 `runtime.output_dir`（默认 `runtime_output/`）
+- 结果：写入 `runtime.output_dir`，默认与 `runtime.log_dir` 相同（即 `.logs/`），可用 `--output` 分离
   - `fills.csv`：成交明细（本地模拟账户记录完整，实盘以券商成交查询为准）
   - `orders.csv`：委托事件（`SUBMIT` / `FILL` / `CANCEL` 等）
   - `records.csv`：周期性策略指标（持仓、公允价、趋势、权益、库存市值、退出状态、逆向选择风险）
   - `summary.json`：运行模式、策略版本、起止权益、总收益率、成交笔数、持仓快照
 
-`runtime_output/` 与 `.logs/` 均不入库。
+`.logs/` 不入库；用 `--output` 指向项目内其它目录时，该目录需自行加入 `.gitignore`。
 
 常用日志标签：
 

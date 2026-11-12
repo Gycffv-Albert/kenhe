@@ -6,6 +6,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 from etfmm.engine import RuntimeEngine
+from etfmm.models import LimitOrderStyle
 from etfmm.settings import Settings
 
 
@@ -69,3 +70,37 @@ def test_empty_replay_builds_runtime_snapshot(tmp_path: Path) -> None:
     assert summary["ending_value"] == settings.runtime.starting_cash
     assert snapshot["status"] == "stopped"
     assert snapshot["mode"] == "paper"
+
+
+def test_monitor_only_blocks_order_and_cancel() -> None:
+    """Read-only account monitoring must reject every order action."""
+    errors: list[str] = []
+    engine = SimpleNamespace(
+        monitor_only=True,
+        logger=SimpleNamespace(
+            error=lambda message, *args: errors.append(message % args)
+        ),
+    )
+    order = SimpleNamespace(order_id=123)
+
+    assert (
+        RuntimeEngine.order(
+            engine,
+            "159981.XSHE",
+            100,
+            LimitOrderStyle(1.0),
+        )
+        is None
+    )
+    assert (
+        RuntimeEngine.order_target(
+            engine,
+            "159981.XSHE",
+            0,
+            LimitOrderStyle(1.0),
+        )
+        is None
+    )
+    RuntimeEngine.cancel_order(engine, order)
+
+    assert len(errors) == 3

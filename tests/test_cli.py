@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import datetime as dt
+import sys
 
 import pytest
 import typer
@@ -12,7 +13,9 @@ from etfmm.cli import (
     LIVE_CONFIRMATION,
     _parse_stop_at,
     _require_live_confirmation,
+    _translate_cli_message,
     app,
+    main,
 )
 from etfmm.settings import Settings
 
@@ -25,6 +28,7 @@ runner = CliRunner()
         "replay",
         "qmt-paper",
         "qmt-nohedge",
+        "account-monitor",
         "qmt-nohedge-live",
         "qmt-live",
         "check",
@@ -35,8 +39,28 @@ def test_subcommand_help(command: str) -> None:
     result = runner.invoke(app, [command, "--help"])
 
     assert result.exit_code == 0
-    assert "--help" in result.output
+    assert "用法：" in result.output
+    assert "选项" in result.output
+    assert "显示帮助并退出。" in result.output
     assert "配置文件" in result.output
+    assert "[选项]" in result.output
+    assert "[OPTIONS]" not in result.output
+
+
+def test_top_level_help_is_chinese() -> None:
+    """验证主命令帮助标题和帮助选项均使用中文。"""
+    result = runner.invoke(app, ["--help"])
+
+    assert result.exit_code == 0
+    assert "用法：" in result.output
+    assert "选项" in result.output
+    assert "命令" in result.output
+    assert "显示帮助并退出。" in result.output
+    assert "[选项]" in result.output
+    assert "[ARGS]..." not in result.output
+    assert "Usage:" not in result.output
+    assert "Options" not in result.output
+    assert "Commands" not in result.output
 
 
 def test_packaged_nohedge_strategy_exists() -> None:
@@ -72,3 +96,49 @@ def test_live_confirmation_guard() -> None:
 
     with pytest.raises(typer.BadParameter):
         _require_live_confirmation("not-confirmed")
+
+
+def test_cli_error_messages_are_chinese(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """验证参数越界和未知命令错误使用中文提示。"""
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        ["etfmm", "qmt-nohedge", "--qmt-port", "0"],
+    )
+    with pytest.raises(SystemExit) as exit_info:
+        main()
+
+    assert exit_info.value.code == 2
+    output = capsys.readouterr().err
+    assert "请尝试" in output
+    assert "错误：参数 '--qmt-port' 的值无效" in output
+    assert "输入值不在范围" in output
+
+
+@pytest.mark.parametrize(
+    ("message", "expected"),
+    [
+        ("No such command 'bogus'.", "不存在命令“bogus”。"),
+        (
+            "Invalid value for '--data-dir': dir 'missing' does not exist.",
+            "参数 '--data-dir' 的值无效：目录“missing”不存在。",
+        ),
+        (
+            "Invalid value for '--execution-mode': Value error, "
+            "'bad' is not one of 'queue', 'touch', 'immediate'.",
+            "参数 '--execution-mode' 的值无效："
+            "'bad' 不是允许值之一：'queue', 'touch', 'immediate'。",
+        ),
+    ],
+)
+def test_cli_message_translation(message: str, expected: str) -> None:
+    """验证常见 Click 错误消息转换为中文。
+
+    Args:
+        message: Click 生成的英文错误消息。
+        expected: 预期中文消息。
+    """
+    assert _translate_cli_message(message) == expected

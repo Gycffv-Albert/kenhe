@@ -8,10 +8,11 @@ runtime:
   execution_mode: queue
   # 模拟账户初始资金 / 实盘入口上报的账户权益（元）
   starting_cash: 10000000.0
-  # 成交、委托、记录与 summary.json 的输出目录
-  output_dir: runtime_output
   # 日志目录，strategy_log.txt 追加写入此处
   log_dir: .logs
+  # 成交、委托、记录与 summary.json 的输出目录；省略时与 log_dir 相同，
+  # 需要与日志分离时取消下一行注释并改写路径
+  # output_dir: runtime_output
   # 是否同步打印到控制台（落盘始终开启）
   log_enabled: true
   # 行情轮询的阻塞超时（秒）
@@ -100,7 +101,7 @@ dashboard:
   host: 127.0.0.1
   port: 8765
   # 启动后是否自动打开浏览器
-  open_browser: false
+  open_browser: true
   # 页面数据刷新间隔（秒）
   refresh_seconds: 1.0
   # 权益曲线保留的最大数据点数

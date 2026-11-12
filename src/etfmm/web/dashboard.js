@@ -109,12 +109,12 @@
     if (!element) {
       return;
     }
-    element.classList.remove("positive", "negative", "neutral");
+    element.classList.remove("rise", "fall", "neutral");
     const number = numberValue(value);
     if (number > 0.000001) {
-      element.classList.add("positive");
+      element.classList.add("rise");
     } else if (number < -0.000001) {
-      element.classList.add("negative");
+      element.classList.add("fall");
     } else {
       element.classList.add("neutral");
     }
@@ -474,8 +474,8 @@
       grid: "#e8e4da",
       text: styles.getPropertyValue("--ink-faint").trim(),
       ink: styles.getPropertyValue("--ink").trim(),
-      positive: styles.getPropertyValue("--positive").trim(),
-      negative: styles.getPropertyValue("--negative").trim(),
+      rise: styles.getPropertyValue("--rise").trim(),
+      fall: styles.getPropertyValue("--fall").trim(),
       surface: styles.getPropertyValue("--surface").trim(),
     };
     const padding = { top: 18, right: 16, bottom: 28, left: 70 };
@@ -527,11 +527,14 @@
     }
 
     const lineColor = values[values.length - 1] >= 0
-      ? colors.positive
-      : colors.negative;
+      ? colors.rise
+      : colors.fall;
     const areaColor = values[values.length - 1] >= 0
-      ? "rgba(8, 123, 105, 0.09)"
-      : "rgba(189, 63, 53, 0.08)";
+      ? "rgba(197, 61, 52, 0.09)"
+      : "rgba(8, 123, 105, 0.08)";
+    const legend = byId("chart-legend-line");
+    legend.classList.remove("positive", "negative", "rise", "fall");
+    legend.classList.add(values[values.length - 1] >= 0 ? "rise" : "fall");
 
     context.beginPath();
     points.forEach((point, index) => {

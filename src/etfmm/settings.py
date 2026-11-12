@@ -13,7 +13,7 @@ from pathlib import Path
 from typing import Any
 
 import yaml
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 PACKAGE_ROOT = Path(__file__).resolve().parent
 PROJECT_ROOT = PACKAGE_ROOT.parents[1]
@@ -40,8 +40,9 @@ class RuntimeSettings(_Section):
 
     execution_mode: ExecutionMode = ExecutionMode.queue
     starting_cash: float = Field(default=10_000_000.0, gt=0)
-    output_dir: Path = Path("runtime_output")
     log_dir: Path = Path(".logs")
+    # 未显式配置时与 log_dir 相同：结果文件与日志放进同一个目录。
+    output_dir: Path | None = None
     log_enabled: bool = True
     poll_timeout_seconds: float = Field(default=0.2, gt=0)
     feed_stall_seconds: float = Field(default=5.0, gt=0)
@@ -59,7 +60,6 @@ class RuntimeSettings(_Section):
     metadata_path: Path = PROJECT_ROOT / "data" / "159981_contract_metadata.csv"
 
     @field_validator(
-        "output_dir",
         "log_dir",
         "strategy_module",
         "pcf_path",
@@ -68,6 +68,20 @@ class RuntimeSettings(_Section):
     @classmethod
     def _resolve_path(cls, value: Path) -> Path:
         return value if value.is_absolute() else (PROJECT_ROOT / value)
+
+    @field_validator("output_dir")
+    @classmethod
+    def _resolve_output_dir(cls, value: Path | None) -> Path | None:
+        if value is None:
+            return None
+        return value if value.is_absolute() else (PROJECT_ROOT / value)
+
+    @model_validator(mode="after")
+    def _default_output_dir(self) -> RuntimeSettings:
+        """未配置输出目录时随日志目录一起写入 ``log_dir``。"""
+        if self.output_dir is None:
+            self.output_dir = self.log_dir
+        return self
 
     def in_session(self, moment: dt.time) -> bool:
         """判断指定时间是否处于连续交易时段。
@@ -137,7 +151,7 @@ class DashboardSettings(_Section):
     enabled: bool = True
     host: str = "127.0.0.1"
     port: int = Field(default=8765, ge=1, le=65535)
-    open_browser: bool = False
+    open_browser: bool = True
     refresh_seconds: float = Field(default=1.0, ge=0.25, le=60.0)
     history_points: int = Field(default=600, ge=60, le=5000)
     recent_events: int = Field(default=30, ge=5, le=200)
@@ -147,7 +161,7 @@ class DashboardSettings(_Section):
     def _require_host(cls, value: str) -> str:
         value = value.strip()
         if not value:
-            raise ValueError("dashboard.host must not be empty")
+            raise ValueError("dashboard.host 不能为空")
         return value
 
 

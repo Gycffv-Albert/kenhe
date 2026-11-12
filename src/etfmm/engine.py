@@ -88,6 +88,7 @@ class RuntimeEngine:
         feed: ReplayFeed | QmtFeed,
         *,
         live: bool = False,
+        monitor_only: bool = False,
         logger: RuntimeLogger | None = None,
         require_pcf: bool = True,
         require_metadata: bool = True,
@@ -98,10 +99,13 @@ class RuntimeEngine:
             settings: 完整运行时配置。
             feed: 本地回放或 QMT 行情源。
             live: 是否启用实盘交易。
+            monitor_only: 是否仅监控真实账户并禁止所有下单、撤单操作。
             logger: 可选的共享日志记录器。
             require_pcf: 是否要求 PCF 文件存在。
             require_metadata: 是否要求合约元数据存在。
         """
+        if monitor_only and not live:
+            raise ValueError("只读账户监控必须连接实盘 QMT 账户")
         settings.validate_files(
             require_pcf=require_pcf,
             require_metadata=require_metadata,
@@ -115,6 +119,7 @@ class RuntimeEngine:
             self.logger.path = Path(runtime.log_dir) / "strategy_log.txt"
         self.feed = feed
         self.live = bool(live)
+        self.monitor_only = bool(monitor_only)
         self.strategy = load_strategy_module(
             runtime.strategy_module,
             settings.strategy_params(),
@@ -182,7 +187,14 @@ class RuntimeEngine:
             self.settings.runtime.output_dir,
             self.logger.path or "-",
         )
-        if self.live:
+        if self.live and self.monitor_only:
+            self.logger.warn(
+                "RUNTIME_ACCOUNT_MONITOR 实盘账户只读监控已启用 "
+                "qmt_path=%s stock_account=%s；禁止下单与撤单。",
+                self.settings.qmt.path,
+                self.settings.qmt.stock_account,
+            )
+        elif self.live:
             self.logger.warn(
                 "RUNTIME_LIVE_ARMED 实盘模式已启用 qmt_path=%s "
                 "stock_account=%s futures_account=%s；将提交真实委托。",
@@ -683,6 +695,12 @@ class RuntimeEngine:
         Args:
             order: 待撤销订单。
         """
+        if self.monitor_only:
+            self.logger.error(
+                "ACCOUNT_MONITOR_ORDER_BLOCKED 只读监控模式禁止撤单 order_id=%s",
+                getattr(order, "order_id", ""),
+            )
+            return
         self.broker.cancel_order(order)
 
     def order(
@@ -703,6 +721,14 @@ class RuntimeEngine:
         Returns:
             已提交订单；未提交时返回 ``None``。
         """
+        if self.monitor_only:
+            self.logger.error(
+                "ACCOUNT_MONITOR_ORDER_BLOCKED 只读监控模式禁止下单 "
+                "security=%s amount=%d",
+                security,
+                amount,
+            )
+            return None
         return self.broker.order(security, amount, style, pindex=pindex)
 
     def order_target(
@@ -725,6 +751,14 @@ class RuntimeEngine:
         Returns:
             已提交订单；无需交易时返回 ``None``。
         """
+        if self.monitor_only:
+            self.logger.error(
+                "ACCOUNT_MONITOR_ORDER_BLOCKED 只读监控模式禁止调仓 "
+                "security=%s target=%d",
+                security,
+                target,
+            )
+            return None
         return self.broker.order_target(
             security,
             target,
@@ -921,6 +955,114 @@ class RuntimeEngine:
             len(getattr(self.broker, "fills", [])),
         )
         self._publish_dashboard(force=True)
+
+    def run_account_monitor(
+        self,
+        *,
+        max_seconds: float | None = None,
+        stop_at: dt.time | None = None,
+    ) -> dict[str, Any]:
+        """只读刷新真实 QMT 账户和监控页面，不执行策略交易。
+
+        Args:
+            max_seconds: 最长监控秒数；``None`` 表示持续运行。
+            stop_at: 可选的本机停止时间。
+
+        Returns:
+            监控停止时的摘要。
+        """
+        if not self.live or not self.monitor_only:
+            raise ValueError("只读监控需要以 monitor_only 模式连接实盘账户")
+
+        self.logger.info(
+            "RUNTIME_ACCOUNT_MONITOR_START 实盘账户只读监控开始 account=%s",
+            self.settings.qmt.stock_account,
+        )
+        self.strategy.initialize(self.context)
+        now = pd.Timestamp.now()
+        self._day_start(now.date())
+        self._set_now(now)
+        self._set_status("running", "monitoring")
+
+        started = now
+        last_order_refresh = 0.0
+        last_trade_refresh = 0.0
+        stop_reason = "monitor_stopped"
+        strategy_g = self.strategy.g
+        code = str(getattr(self.strategy, "CFG", {}).get("etf", ""))
+
+        try:
+            while True:
+                now = pd.Timestamp.now()
+                self._set_now(now)
+                tick = self.feed.poll(
+                    timeout=self.settings.runtime.poll_timeout_seconds
+                )
+                if tick is not None:
+                    self._tick_count += 1
+                    self.feed.remember(tick)
+                    self.broker.on_tick(tick)
+
+                stamp = time.monotonic()
+                if stamp - last_order_refresh >= 0.5:
+                    last_order_refresh = stamp
+                    try:
+                        self.broker.refresh(now, force=True)
+                        strategy_g.last_open_orders = list(
+                            self.broker.get_open_orders()
+                        )
+                    except Exception as exc:
+                        self.logger.error(
+                            "ACCOUNT_MONITOR_ORDER_REFRESH_FAILED "
+                            "真实账户委托刷新失败 error=%s",
+                            exc,
+                        )
+
+                if stamp - last_trade_refresh >= 1.0:
+                    last_trade_refresh = stamp
+                    try:
+                        trades = self.broker.get_trades()
+                        self.broker.fills = [
+                            row
+                            for row in trades
+                            if str(row.get("security", "")).upper() == code.upper()
+                        ]
+                    except Exception as exc:
+                        self.logger.error(
+                            "ACCOUNT_MONITOR_TRADE_REFRESH_FAILED "
+                            "真实账户成交刷新失败 error=%s",
+                            exc,
+                        )
+
+                self._publish_dashboard(force=True)
+                now = pd.Timestamp.now()
+                if (
+                    max_seconds is not None
+                    and (now - started).total_seconds() >= max_seconds
+                ):
+                    stop_reason = "max_seconds"
+                    break
+                if stop_at is not None and now.time() >= stop_at:
+                    stop_reason = "stop_at"
+                    break
+        except KeyboardInterrupt:
+            stop_reason = "interrupt"
+        finally:
+            self._set_status("stopped", stop_reason)
+
+        self.logger.info(
+            "RUNTIME_ACCOUNT_MONITOR_STOP 实盘账户只读监控停止 reason=%s equity=%.2f",
+            stop_reason,
+            float(self.broker.total_value),
+        )
+        return {
+            "runtime": "qmt_account_monitor",
+            "status": self.status,
+            "stop_reason": stop_reason,
+            "account": self.settings.qmt.stock_account,
+            "equity": float(self.broker.total_value),
+            "available_cash": float(self.broker.available_cash),
+        }
 
     def run_replay(self) -> dict[str, Any]:
         """执行完整本地回放并写出结果文件。

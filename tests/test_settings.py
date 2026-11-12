@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+from importlib import metadata
+
 import pytest
 from pydantic import ValidationError
 
+import etfmm
 from etfmm.settings import RuntimeSettings, Settings
 
 
@@ -15,8 +18,30 @@ def test_default_settings_load() -> None:
     assert settings.runtime.starting_cash > 0
     assert settings.strategy.max_inventory_notional == 100_000.0
     assert settings.dashboard.enabled
+    assert settings.dashboard.open_browser
     assert settings.dashboard.port == 8765
     assert settings.runtime.strategy_module.is_file()
+
+
+def test_package_version_matches_metadata() -> None:
+    """验证包内版本号与 pyproject.toml 的打包元数据一致。"""
+    assert metadata.version("etfmm") == etfmm.__version__
+
+
+def test_output_dir_follows_log_dir(tmp_path) -> None:
+    """验证未配置输出目录时结果文件与日志写入同一目录。"""
+    settings = Settings.load(overrides={"runtime": {"log_dir": str(tmp_path / "logs")}})
+
+    assert settings.runtime.output_dir == settings.runtime.log_dir
+    assert settings.runtime.output_dir == tmp_path / "logs"
+
+
+def test_output_dir_override_is_kept(tmp_path) -> None:
+    """验证显式配置的输出目录不会被日志目录覆盖。"""
+    output = tmp_path / "results"
+    settings = Settings.load(overrides={"runtime": {"output_dir": str(output)}})
+
+    assert settings.runtime.output_dir == output
 
 
 def test_strategy_params_take_contract_rules_from_broker() -> None:

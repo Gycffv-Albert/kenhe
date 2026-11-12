@@ -98,8 +98,7 @@ CFG = {
     'session_afternoon_end': '15:00',
 }
 
-# 运行时覆盖项来自 config/settings.yaml；引擎会在模块主体执行前注入
-# STRATEGY_PARAMS。
+# 引擎会在模块主体执行前注入来自 config/settings.yaml 的 STRATEGY_PARAMS。
 CFG.update(globals().get('STRATEGY_PARAMS') or {})
 
 

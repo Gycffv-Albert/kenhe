@@ -253,7 +253,14 @@ class RuntimeLogger:
             self._write_file(line)
 
     def snapshot(self, limit: int | None = None) -> list[str]:
-        """Return a thread-safe copy of recent log lines."""
+        """返回线程安全的近期日志副本。
+
+        Args:
+            limit: 最多返回的日志行数；为 ``None`` 时返回全部记录。
+
+        Returns:
+            按写入顺序排列的日志文本。
+        """
         with self._lock:
             if limit is None:
                 return list(self.lines)

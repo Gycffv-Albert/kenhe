@@ -637,18 +637,21 @@ class XtQuantBroker(BrokerBase):
         self.trader.start()
         connected = self.trader.connect()
         if connected != 0:
-            self.logger.error("QMT_TRADER_CONNECT_FAILED code=%s", connected)
+            self.logger.error(
+                "QMT_TRADER_CONNECT_FAILED QMT 交易连接失败 code=%s",
+                connected,
+            )
             raise RuntimeError(f"QMT 交易连接失败：{connected}")
-        self.logger.info("QMT_TRADER_CONNECTED code=%s", connected)
+        self.logger.info("QMT_TRADER_CONNECTED QMT 交易连接成功 code=%s", connected)
         self.stock_account = xttype.StockAccount(stock_account_id, "STOCK")
         if self.trader.subscribe(self.stock_account) != 0:
             self.logger.error(
-                "QMT_ACCOUNT_SUBSCRIBE_FAILED account=%s type=STOCK",
+                "QMT_ACCOUNT_SUBSCRIBE_FAILED 股票账户订阅失败 account=%s type=STOCK",
                 stock_account_id,
             )
             raise RuntimeError("QMT 股票账户订阅失败")
         self.logger.info(
-            "QMT_ACCOUNT_SUBSCRIBED account=%s type=STOCK",
+            "QMT_ACCOUNT_SUBSCRIBED 股票账户订阅成功 account=%s type=STOCK",
             stock_account_id,
         )
         self.futures_account = None
@@ -659,12 +662,13 @@ class XtQuantBroker(BrokerBase):
             )
             if self.trader.subscribe(self.futures_account) != 0:
                 self.logger.error(
-                    "QMT_ACCOUNT_SUBSCRIBE_FAILED account=%s type=FUTURE",
+                    "QMT_ACCOUNT_SUBSCRIBE_FAILED 期货账户订阅失败 "
+                    "account=%s type=FUTURE",
                     futures_account_id,
                 )
                 raise RuntimeError("QMT 期货账户订阅失败")
             self.logger.info(
-                "QMT_ACCOUNT_SUBSCRIBED account=%s type=FUTURE",
+                "QMT_ACCOUNT_SUBSCRIBED 期货账户订阅成功 account=%s type=FUTURE",
                 futures_account_id,
             )
         self.starting_cash = float(starting_cash)

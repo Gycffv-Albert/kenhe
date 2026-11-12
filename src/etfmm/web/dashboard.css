@@ -13,6 +13,10 @@
   --positive-soft: #e3f2ed;
   --negative: #bd3f35;
   --negative-soft: #f8e7e3;
+  --rise: #c53d34;
+  --rise-soft: #f8e7e3;
+  --fall: #087b69;
+  --fall-soft: #e3f2ed;
   --warning: #9a671f;
   --warning-soft: #f5ecd9;
   --neutral-soft: #ecebe5;
@@ -267,6 +271,16 @@ button:focus-visible {
   color: var(--ink-soft);
 }
 
+.change.rise,
+.rise {
+  color: var(--rise);
+}
+
+.change.fall,
+.fall {
+  color: var(--fall);
+}
+
 .subtle {
   color: var(--ink-faint);
   font-size: 12px;
@@ -431,6 +445,14 @@ button:focus-visible {
 
 .legend-line.negative {
   background: var(--negative);
+}
+
+.legend-line.rise {
+  background: var(--rise);
+}
+
+.legend-line.fall {
+  background: var(--fall);
 }
 
 .side-stack {
@@ -647,12 +669,12 @@ tbody tr:last-child td {
 }
 
 .side-buy {
-  color: var(--negative);
+  color: var(--rise);
   font-weight: 700;
 }
 
 .side-sell {
-  color: var(--positive);
+  color: var(--fall);
   font-weight: 700;
 }
 

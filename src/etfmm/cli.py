@@ -4,10 +4,19 @@ from __future__ import annotations
 
 import datetime as dt
 import json
+import re
 from pathlib import Path
 from typing import Annotated, Any
 
 import typer
+from click import Argument, Context, HelpFormatter
+from typer._click.exceptions import (
+    ClickException,
+    NoArgsIsHelpError,
+    UsageError,
+)
+from typer.core import TyperCommand, TyperGroup
+from typer.exceptions import Abort, Exit
 
 from .dashboard import PnLDashboardServer
 from .engine import RuntimeEngine
@@ -23,66 +32,95 @@ CONFIG_HELP = (
 )
 
 
-ConfigOption = Annotated[Path | None, typer.Option("--config", help=CONFIG_HELP)]
+ConfigOption = Annotated[
+    Path | None,
+    typer.Option("--config", metavar="路径", help=CONFIG_HELP),
+]
 StrategyOption = Annotated[
     Path | None,
-    typer.Option("--strategy", help="JoinQuant 兼容策略模块路径。"),
+    typer.Option("--strategy", metavar="路径", help="JoinQuant 兼容策略模块路径。"),
 ]
 MetadataOption = Annotated[
     Path | None,
-    typer.Option("--metadata", help="合约元数据 CSV 文件。"),
+    typer.Option("--metadata", metavar="路径", help="合约元数据 CSV 文件。"),
 ]
 PcfOption = Annotated[
     Path | None,
-    typer.Option("--pcf", help="对冲策略使用的 PCF CSV 文件。"),
+    typer.Option("--pcf", metavar="路径", help="对冲策略使用的 PCF CSV 文件。"),
 ]
 CapitalOption = Annotated[
     float | None,
-    typer.Option("--capital", min=0.01, help="初始资金或账户报告权益。"),
+    typer.Option(
+        "--capital",
+        min=0.01,
+        metavar="金额",
+        help="初始资金或账户报告权益。",
+    ),
 ]
 ExecutionModeOption = Annotated[
     ExecutionMode | None,
-    typer.Option("--execution-mode", help="模拟成交模型。"),
+    typer.Option(
+        "--execution-mode",
+        metavar="模式",
+        help="模拟成交模型：queue、touch 或 immediate。",
+    ),
 ]
 QmtIpOption = Annotated[
     str | None,
-    typer.Option("--qmt-ip", help="MiniQMT 行情服务地址。"),
+    typer.Option("--qmt-ip", metavar="地址", help="MiniQMT 行情服务地址。"),
 ]
 QmtPortOption = Annotated[
     int | None,
-    typer.Option("--qmt-port", min=1, max=65535, help="MiniQMT 行情服务端口。"),
+    typer.Option(
+        "--qmt-port",
+        min=1,
+        max=65535,
+        metavar="端口",
+        help="MiniQMT 行情服务端口。",
+    ),
 ]
 DurationOption = Annotated[
     float | None,
     typer.Option(
         "--duration-seconds",
         min=0.0,
+        metavar="秒数",
         help="运行指定秒数后停止；省略时运行到市场停止时间。",
     ),
 ]
 StopAtOption = Annotated[
     str | None,
-    typer.Option("--stop-at", help="本地停止时间，格式为 HH:MM 或 HH:MM:SS。"),
+    typer.Option(
+        "--stop-at",
+        metavar="时间",
+        help="本地停止时间，格式为 HH:MM 或 HH:MM:SS。",
+    ),
 ]
 OutputOption = Annotated[
     Path | None,
-    typer.Option("--output", help="运行时输出文件目录。"),
+    typer.Option("--output", metavar="路径", help="运行时输出文件目录。"),
 ]
 QmtPathOption = Annotated[
     Path | None,
-    typer.Option("--qmt-path", help="MiniQMT 的 userdata_mini 目录。"),
+    typer.Option(
+        "--qmt-path",
+        metavar="路径",
+        help="MiniQMT 的 userdata_mini 目录。",
+    ),
 ]
 StockAccountOption = Annotated[
     str | None,
-    typer.Option("--stock-account", help="策略专用的 QMT 股票账户号。"),
+    typer.Option(
+        "--stock-account", metavar="账户号", help="策略专用的 QMT 股票账户号。"
+    ),
 ]
 FuturesAccountOption = Annotated[
     str | None,
-    typer.Option("--futures-account", help="QMT 期货账户号。"),
+    typer.Option("--futures-account", metavar="账户号", help="QMT 期货账户号。"),
 ]
 LiveConfirmOption = Annotated[
     str,
-    typer.Option("--live-confirm", help="实盘交易确认口令。"),
+    typer.Option("--live-confirm", metavar="确认口令", help="实盘交易确认口令。"),
 ]
 DashboardOption = Annotated[
     bool | None,
@@ -90,17 +128,118 @@ DashboardOption = Annotated[
 ]
 DashboardHostOption = Annotated[
     str | None,
-    typer.Option("--dashboard-host", help="PnL 网页监听地址。"),
+    typer.Option("--dashboard-host", metavar="地址", help="PnL 网页监听地址。"),
 ]
 DashboardPortOption = Annotated[
     int | None,
-    typer.Option("--dashboard-port", min=1, max=65535, help="PnL 网页监听端口。"),
+    typer.Option(
+        "--dashboard-port",
+        min=1,
+        max=65535,
+        metavar="端口",
+        help="PnL 网页监听端口。",
+    ),
 ]
+
+
+class _ChineseHelpMixin:
+    """提供 Typer/Click 的中文帮助标题和帮助选项。"""
+
+    def format_usage(self, ctx: Context, formatter: HelpFormatter) -> None:
+        """输出中文用法行。
+
+        Args:
+            ctx: Click 命令上下文。
+            formatter: 帮助文本格式化器。
+        """
+        pieces = self.collect_usage_pieces(ctx)
+        formatter.write_usage(
+            ctx.command_path,
+            " ".join(pieces),
+            prefix="用法： ",
+        )
+
+    def _format_options(self, ctx: Context, formatter: HelpFormatter) -> None:
+        """输出中文选项段落。
+
+        Args:
+            ctx: Click 命令上下文。
+            formatter: 帮助文本格式化器。
+        """
+        options = []
+        for param in self.get_params(ctx):
+            record = param.get_help_record(ctx)
+            if record is not None and not isinstance(param, Argument):
+                options.append(record)
+        if options:
+            with formatter.section("选项"):
+                formatter.write_dl(options)
+
+    def get_help_option(self, ctx: Context):
+        """返回使用中文说明的帮助选项。"""
+        option = super().get_help_option(ctx)
+        if option is not None:
+            option.help = "显示帮助并退出。"
+        return option
+
+
+class ChineseTyperCommand(_ChineseHelpMixin, TyperCommand):
+    """使用中文帮助标题的 Typer 子命令。"""
+
+    def format_options(self, ctx: Context, formatter: HelpFormatter) -> None:
+        """输出子命令选项。
+
+        Args:
+            ctx: Click 命令上下文。
+            formatter: 帮助文本格式化器。
+        """
+        self._format_options(ctx, formatter)
+
+
+class ChineseTyperGroup(_ChineseHelpMixin, TyperGroup):
+    """使用中文帮助标题的 Typer 命令组。"""
+
+    def format_options(self, ctx: Context, formatter: HelpFormatter) -> None:
+        """输出命令组选项和子命令列表。
+
+        Args:
+            ctx: Click 命令上下文。
+            formatter: 帮助文本格式化器。
+        """
+        self._format_options(ctx, formatter)
+        self.format_commands(ctx, formatter)
+
+    def format_commands(self, ctx: Context, formatter: HelpFormatter) -> None:
+        """输出中文子命令段落。
+
+        Args:
+            ctx: Click 命令上下文。
+            formatter: 帮助文本格式化器。
+        """
+        commands = []
+        for subcommand in self.list_commands(ctx):
+            command = self.get_command(ctx, subcommand)
+            if command is None or command.hidden:
+                continue
+            commands.append((subcommand, command))
+        if not commands:
+            return
+        limit = formatter.width - 6 - max(len(name) for name, _ in commands)
+        rows = [
+            (subcommand, command.get_short_help_str(limit))
+            for subcommand, command in commands
+        ]
+        if rows:
+            with formatter.section("命令"):
+                formatter.write_dl(rows)
 
 
 app = typer.Typer(
     name=APP_NAME,
+    cls=ChineseTyperGroup,
     help="JoinQuant 兼容 ETF 策略的回放、本地模拟和 MiniQMT 运行入口。",
+    options_metavar="[选项]",
+    subcommand_metavar="命令 [参数]...",
     no_args_is_help=True,
     add_completion=False,
     pretty_exceptions_enable=False,
@@ -337,7 +476,7 @@ def _run_qmt(
             dashboard.start()
         except Exception as exc:
             logger.error(
-                "DASHBOARD_START_FAILED host=%s port=%s error=%s",
+                "DASHBOARD_START_FAILED 监控面板启动失败 host=%s port=%s error=%s",
                 settings.dashboard.host,
                 settings.dashboard.port,
                 exc,
@@ -348,6 +487,78 @@ def _run_qmt(
             return engine.run_live(
                 max_seconds=duration_seconds,
                 stop_at=_parse_stop_at(stop_at, settings.runtime.stop_at),
+            )
+        except BaseException as exc:
+            engine.mark_error(exc)
+            raise
+    finally:
+        if dashboard is not None:
+            dashboard.stop()
+        engine.close()
+
+
+def _run_account_monitor(
+    settings: Settings,
+    *,
+    duration_seconds: float | None,
+    stop_at: str | None,
+) -> dict[str, Any]:
+    """只读连接真实 QMT 账户并启动监控页面。"""
+    logger = RuntimeLogger(path=settings.runtime.log_dir / "strategy_log.txt")
+    logger.info(
+        "RUNTIME_CLI 启动实盘账户只读监控 account=%s qmt_path=%s "
+        "dashboard=%s:%s duration_seconds=%s stop_at=%s",
+        settings.qmt.stock_account,
+        settings.qmt.path,
+        settings.dashboard.host,
+        settings.dashboard.port,
+        duration_seconds if duration_seconds is not None else "-",
+        stop_at or "-",
+    )
+    feed = QmtFeed(
+        ip=settings.qmt.ip,
+        port=settings.qmt.port,
+        logger=logger,
+        settings=settings.feed,
+    )
+    engine = RuntimeEngine(
+        settings,
+        feed,
+        live=True,
+        monitor_only=True,
+        logger=logger,
+        require_pcf=False,
+        require_metadata=False,
+    )
+    dashboard: PnLDashboardServer | None = None
+    if settings.dashboard.enabled:
+        dashboard = PnLDashboardServer(
+            engine.dashboard_snapshot,
+            host=settings.dashboard.host,
+            port=settings.dashboard.port,
+            refresh_seconds=settings.dashboard.refresh_seconds,
+            open_browser=settings.dashboard.open_browser,
+            message_callback=logger.info,
+        )
+        try:
+            dashboard.start()
+        except Exception as exc:
+            logger.error(
+                "DASHBOARD_START_FAILED 监控面板启动失败 host=%s port=%s error=%s",
+                settings.dashboard.host,
+                settings.dashboard.port,
+                exc,
+            )
+            dashboard = None
+    try:
+        try:
+            return engine.run_account_monitor(
+                max_seconds=duration_seconds,
+                stop_at=(
+                    _parse_stop_at(stop_at, settings.runtime.stop_at)
+                    if stop_at
+                    else None
+                ),
             )
         except BaseException as exc:
             engine.mark_error(exc)
@@ -399,7 +610,12 @@ def _echo_result(result: dict[str, Any]) -> None:
     typer.echo(json.dumps(result, ensure_ascii=False, indent=2))
 
 
-@app.command("replay", help="回放本地 QMT 风格 Tick 文件。")
+@app.command(
+    "replay",
+    cls=ChineseTyperCommand,
+    help="回放本地 QMT 风格 Tick 文件。",
+    options_metavar="[选项]",
+)
 def replay(
     data_dir: Annotated[
         Path,
@@ -456,7 +672,12 @@ def replay(
     )
 
 
-@app.command("qmt-paper", help="使用 QMT 行情和内置模拟账户运行。")
+@app.command(
+    "qmt-paper",
+    cls=ChineseTyperCommand,
+    help="使用 QMT 行情和内置模拟账户运行。",
+    options_metavar="[选项]",
+)
 def qmt_paper(
     config: ConfigOption = None,
     strategy: StrategyOption = None,
@@ -519,7 +740,9 @@ def qmt_paper(
 
 @app.command(
     "qmt-nohedge",
+    cls=ChineseTyperCommand,
     help="仅使用 QMT 行情和 ETF 进行单腿做市，不依赖期货或 PCF。",
+    options_metavar="[选项]",
 )
 def qmt_nohedge(
     config: ConfigOption = None,
@@ -576,8 +799,61 @@ def qmt_nohedge(
 
 
 @app.command(
+    "account-monitor",
+    cls=ChineseTyperCommand,
+    help="只读显示真实 QMT 账户，不提交或撤销任何委托。",
+    options_metavar="[选项]",
+)
+def account_monitor(
+    config: ConfigOption = None,
+    qmt_ip: QmtIpOption = None,
+    qmt_port: QmtPortOption = None,
+    qmt_path: QmtPathOption = None,
+    stock_account: StockAccountOption = None,
+    duration_seconds: DurationOption = None,
+    stop_at: StopAtOption = None,
+    dashboard: DashboardOption = None,
+    dashboard_host: DashboardHostOption = None,
+    dashboard_port: DashboardPortOption = None,
+) -> None:
+    """只读监控真实 QMT 账户权益、持仓、委托和成交。
+
+    Args:
+        config: 显式 YAML 配置文件。
+        qmt_ip: MiniQMT 行情服务地址。
+        qmt_port: MiniQMT 行情服务端口。
+        qmt_path: MiniQMT 数据目录。
+        stock_account: 真实股票账户号。
+        duration_seconds: 最长监控秒数。
+        stop_at: 本机停止时间。
+        dashboard: 是否启用 PnL 网页监控。
+        dashboard_host: PnL 网页监听地址。
+        dashboard_port: PnL 网页监听端口。
+    """
+    settings = _load_settings(
+        config,
+        qmt_ip=qmt_ip,
+        qmt_port=qmt_port,
+        qmt_path=qmt_path,
+        stock_account=stock_account,
+        dashboard_enabled=dashboard,
+        dashboard_host=dashboard_host,
+        dashboard_port=dashboard_port,
+    )
+    _echo_result(
+        _run_account_monitor(
+            settings,
+            duration_seconds=duration_seconds,
+            stop_at=stop_at,
+        )
+    )
+
+
+@app.command(
     "qmt-nohedge-live",
+    cls=ChineseTyperCommand,
     help="使用 QMT 行情并提交 ETF 单腿实盘股票委托。",
+    options_metavar="[选项]",
 )
 def qmt_nohedge_live(
     live_confirm: LiveConfirmOption,
@@ -642,7 +918,12 @@ def qmt_nohedge_live(
     )
 
 
-@app.command("qmt-live", help="使用 QMT 行情并提交股票与期货实盘委托。")
+@app.command(
+    "qmt-live",
+    cls=ChineseTyperCommand,
+    help="使用 QMT 行情并提交股票与期货实盘委托。",
+    options_metavar="[选项]",
+)
 def qmt_live(
     live_confirm: LiveConfirmOption,
     config: ConfigOption = None,
@@ -715,7 +996,12 @@ def qmt_live(
     )
 
 
-@app.command("check", help="检查运行包和 QMT 行情连接状态。")
+@app.command(
+    "check",
+    cls=ChineseTyperCommand,
+    help="检查运行包和 QMT 行情连接状态。",
+    options_metavar="[选项]",
+)
 def check(
     config: ConfigOption = None,
     qmt_ip: QmtIpOption = None,
@@ -732,9 +1018,129 @@ def check(
     _echo_result(_check_connection(settings))
 
 
+def _translate_cli_detail(message: str) -> str:
+    """将常见 Click 参数错误详情转换为中文。"""
+    for prefix in ("Value error, ", "Type error, ", "Assertion failed, "):
+        if message.startswith(prefix):
+            return _translate_cli_detail(message[len(prefix) :])
+    choice_match = re.match(r"^(.+) is not one of (.+)\.$", message)
+    if choice_match:
+        return f"{choice_match.group(1)} 不是允许值之一：{choice_match.group(2)}。"
+    range_match = re.match(r"^(.+) is not in the range (.+)\.$", message)
+    if range_match:
+        return f"{range_match.group(1)} 不在范围 {range_match.group(2)} 内。"
+    minimum_match = re.match(
+        r"^Input should be greater than or equal to (.+)$",
+        message,
+    )
+    if minimum_match:
+        return f"输入值不在范围，必须大于或等于 {minimum_match.group(1)}。"
+    maximum_match = re.match(
+        r"^Input should be less than or equal to (.+)$",
+        message,
+    )
+    if maximum_match:
+        return f"输入值不在范围，必须小于或等于 {maximum_match.group(1)}。"
+    greater_match = re.match(r"^Input should be greater than (.+)$", message)
+    if greater_match:
+        return f"输入值必须大于 {greater_match.group(1)}。"
+    less_match = re.match(r"^Input should be less than (.+)$", message)
+    if less_match:
+        return f"输入值必须小于 {less_match.group(1)}。"
+    if message == "Input should be a valid integer":
+        return "输入值必须是有效整数。"
+    if message == "Input should be a valid number":
+        return "输入值必须是有效数字。"
+    if message == "Field required":
+        return "此字段为必填项。"
+    number_match = re.match(r"^(.+) is not a valid (.+)\.$", message)
+    if number_match:
+        return f"{number_match.group(1)} 不是有效的 {number_match.group(2)} 值。"
+    path_match = re.match(
+        r"^(Path|File|Directory|path|file|dir) '(.+)' does not exist\.$",
+        message,
+        re.IGNORECASE,
+    )
+    if path_match:
+        kind = {
+            "path": "路径",
+            "file": "文件",
+            "dir": "目录",
+            "directory": "目录",
+        }[path_match.group(1).lower()]
+        return f"{kind}“{path_match.group(2)}”不存在。"
+    value_match = re.match(r"^Option '(.+)' does not take a value\.$", message)
+    if value_match:
+        return f"选项“{value_match.group(1)}”不接受参数值。"
+    option_match = re.match(r"^No such option: (.+)$", message)
+    if option_match:
+        return f"不存在选项：{option_match.group(1)}"
+    return message
+
+
+def _translate_cli_message(message: str) -> str:
+    """将常见 Click 错误消息转换为中文。
+
+    Args:
+        message: Click 生成的英文错误消息。
+
+    Returns:
+        保留参数名和技术值的中文错误消息。
+    """
+    invalid_prefix = "Invalid value for "
+    if message.startswith(invalid_prefix) and ": " in message:
+        param, detail = message[len(invalid_prefix) :].split(": ", 1)
+        return f"参数 {param} 的值无效：{_translate_cli_detail(detail)}"
+    invalid_value = "Invalid value: "
+    if message.startswith(invalid_value):
+        return f"参数值无效：{_translate_cli_detail(message[len(invalid_value) :])}"
+    command_match = re.match(r"^No such command '(.+)'\.$", message)
+    if command_match:
+        return f"不存在命令“{command_match.group(1)}”。"
+    missing_match = re.match(
+        r"^Missing (option|argument|parameter)(.*)\.(.*)$", message
+    )
+    if missing_match:
+        kind = {
+            "option": "选项",
+            "argument": "参数",
+            "parameter": "参数",
+        }[missing_match.group(1)]
+        return f"缺少{kind}{missing_match.group(2)}。{missing_match.group(3)}".rstrip()
+    return _translate_cli_detail(message)
+
+
+def _show_cli_error(error: ClickException) -> None:
+    """以中文格式输出 Click 命令行错误。
+
+    Args:
+        error: 待输出的 Click 异常。
+    """
+    if isinstance(error, UsageError) and error.ctx is not None:
+        typer.echo(error.ctx.get_usage(), err=True)
+        help_option = error.ctx.help_option_names[0]
+        typer.echo(
+            f"请尝试“{error.ctx.command_path} {help_option}”查看帮助。\n",
+            err=True,
+        )
+    typer.echo(f"错误：{_translate_cli_message(error.format_message())}", err=True)
+
+
 def main() -> None:
     """启动 Typer 命令行应用。"""
-    app(prog_name=APP_NAME)
+    try:
+        app(prog_name=APP_NAME, standalone_mode=False)
+    except Exit as error:
+        raise SystemExit(int(error.exit_code or 0)) from None
+    except NoArgsIsHelpError as error:
+        typer.echo(error.format_message(), err=True)
+        raise SystemExit(int(error.exit_code or 2)) from None
+    except Abort:
+        typer.echo("错误：操作已中止。", err=True)
+        raise SystemExit(1) from None
+    except ClickException as error:
+        _show_cli_error(error)
+        raise SystemExit(int(error.exit_code or 1)) from None
 
 
 if __name__ == "__main__":
