@@ -10,6 +10,7 @@ from typing import Any
 
 import numpy as np
 import pandas as pd
+from xtquant import xtconstant, xttrader, xttype
 
 from .models import (
     JQOrder,
@@ -609,8 +610,6 @@ class XtQuantBroker(BrokerBase):
             ValueError: 缺少 QMT 路径或股票账户号时抛出。
             RuntimeError: QMT 连接或账户订阅失败时抛出。
         """
-        from xtquant import xtconstant, xttrader, xttype
-
         self.settings = settings or BrokerSettings()
         self.xtconstant = xtconstant
         self.xttype = xttype

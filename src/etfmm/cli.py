@@ -17,6 +17,7 @@ from typer._click.exceptions import (
 )
 from typer.core import TyperCommand, TyperGroup
 from typer.exceptions import Abort, Exit
+from xtquant import xtdata
 
 from .dashboard import PnLDashboardServer
 from .engine import RuntimeEngine
@@ -578,8 +579,6 @@ def _check_connection(settings: Settings) -> dict[str, Any]:
     Returns:
         连接状态、ETF 最新价和文件可用性。
     """
-    from xtquant import xtdata
-
     xtdata.enable_hello = False
     if settings.qmt.ip and settings.qmt.ip != "127.0.0.1":
         xtdata.connect(ip=settings.qmt.ip, port=settings.qmt.port)

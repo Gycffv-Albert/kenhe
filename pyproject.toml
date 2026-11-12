@@ -21,6 +21,7 @@ dependencies = [
     "pydantic>=2.10",
     "pyyaml>=6.0",
     "typer>=0.16",
+    "xtquant>=250807.1.2",
 ]
 
 [project.scripts]

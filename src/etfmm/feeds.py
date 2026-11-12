@@ -14,6 +14,7 @@ from typing import Any
 
 import numpy as np
 import pandas as pd
+from xtquant import xtdata
 
 from .models import RuntimeLogger, TickSnapshot
 from .settings import FeedSettings
@@ -430,8 +431,6 @@ class QmtFeed:
             logger: 共享日志记录器。
             settings: 行情读取配置。
         """
-        from xtquant import xtdata
-
         self.settings = settings or FeedSettings()
         self.logger = logger or RuntimeLogger()
         self.xtdata = xtdata

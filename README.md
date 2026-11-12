@@ -94,7 +94,7 @@ uv run ruff format --check .
 
 ### 接入 MiniQMT
 
-先登录 MiniQMT 客户端，`qmt.path` 指向 xttrader 连接的 `userdata_mini` 目录，`qmt.stock_account` 填券商资金账号。把本项目安装到 MiniQMT 使用的解释器（`xtquant` 由客户端提供，不进入 PyPI 依赖）：
+先登录 MiniQMT 客户端，`qmt.path` 指向 xttrader 连接的 `userdata_mini` 目录，`qmt.stock_account` 填券商资金账号。把本项目安装到 MiniQMT 使用的解释器（`xtquant` 作为依赖从 PyPI 安装，已声明在 `pyproject.toml`）：
 
 ```powershell
 uv pip install --python $PythonExe -e .
