@@ -242,7 +242,10 @@ class ReplayFeed:
             "askVol",
         )
         frame["_volume"] = _book_column(frame, "volume", "tickvol", "pvolume")
-        frame["_pvolume"] = _book_column(frame, "pvolume", "volume")
+        # 仅接受显式 pvolume 列（按份的累计量）。缺失时保持 0，
+        # 由 PaperBroker 用 source_volume(手) × etf_lot 做正确换算；
+        # 若回退到 volume 列，会把“手”直接当“份”差分，撮合容量缩小 100 倍。
+        frame["_pvolume"] = _book_column(frame, "pvolume")
         frame["_settlement"] = _book_column(
             frame, "lastSettlementPrice", "last_settlement"
         )
@@ -275,9 +278,17 @@ class ReplayFeed:
             last = float(raw_last)
             bid = float(raw_bid)
             ask = float(raw_ask)
+            if not np.isfinite(bid) or bid < 0 or not np.isfinite(ask) or ask < 0:
+                continue
+            # 双边有效直接接受；单边盘口（涨跌停）保留、缺失边记 0；
+            # 双边皆空的 Tick 在回放中无停牌标记可依赖，直接丢弃。
+            if bid > 0 and ask > 0 and ask < bid:
+                continue
+            if bid <= 0 and ask <= 0:
+                continue
             if not np.isfinite(last) or last <= 0:
-                last = (bid + ask) / 2.0
-            if not np.isfinite(bid + ask) or bid <= 0 or ask < bid:
+                last = (bid + ask) / 2.0 if bid > 0 and ask > 0 else max(bid, ask)
+            if not np.isfinite(last) or last <= 0:
                 continue
             tick_dt = pd.Timestamp(raw_dt)
             result.append(
@@ -483,12 +494,21 @@ class QmtFeed:
                     .tz_convert("Asia/Shanghai")
                     .tz_localize(None)
                 )
-        last = float(row.get("lastPrice") or 0.0)
+        # _first 已过滤 NaN/inf；lastPrice 与 stockStatus 同样走 _first，
+        # 避免 NaN 为真值绕过校验、int(NaN) 抛错导致回调线程丢弃同批 Tick。
+        last = _first(row.get("lastPrice"))
         bid = _first(row.get("bidPrice"))
         ask = _first(row.get("askPrice"))
+        paused = int(_first(row.get("stockStatus"))) in (1, 2)
+        if bid > 0 and ask > 0 and ask < bid:
+            return None
+        if bid <= 0 and ask <= 0 and last <= 0 and not paused:
+            # 停牌或无盘口：保留 Tick 使 paused/最新价可观测，盘口记 0；
+            # 无任何可用信息时才丢弃。
+            return None
         if last <= 0:
-            last = (bid + ask) / 2.0 if bid > 0 and ask > 0 else 0.0
-        if last <= 0 or bid <= 0 or ask <= 0 or ask < bid:
+            last = (bid + ask) / 2.0 if bid > 0 and ask > 0 else max(bid, ask)
+        if last <= 0:
             return None
         detail = self._details_for(qmt_code)
         return TickSnapshot(
@@ -506,7 +526,7 @@ class QmtFeed:
                 detail.get("DownStopPrice")
                 or last * self.settings.limit_down_multiplier
             ),
-            paused=int(row.get("stockStatus") or 0) in (1, 2),
+            paused=paused,
             source_volume=float(row.get("volume") or 0.0),
             source_pvolume=float(row.get("pvolume") or 0.0),
         )
@@ -516,7 +536,16 @@ class QmtFeed:
             if isinstance(rows, dict):
                 rows = [rows]
             for row in rows or []:
-                tick = self._snapshot(qmt_code, dict(row))
+                try:
+                    tick = self._snapshot(qmt_code, dict(row))
+                except Exception as exc:
+                    # 单条解析失败只丢该条，不让回调线程整批丢失其它合约。
+                    self.logger.warn(
+                        "QMT_TICK_PARSE_FAILED 解析 Tick 失败 code=%s error=%s",
+                        qmt_code,
+                        exc,
+                    )
+                    continue
                 if tick is None:
                     self._dropped_ticks += 1
                     if self._dropped_ticks == 1 or self._dropped_ticks % 500 == 0:
@@ -558,9 +587,19 @@ class QmtFeed:
             if initial:
                 tick = self._snapshot(qmt_code, dict(initial))
                 if tick is not None:
-                    with self._lock:
-                        self.latest[tick.code] = tick
-                    self._events.put(tick)
+                    # 盘前/断线重连时 get_full_tick 可能返回上一交易日快照，
+                    # 入队会把引擎交易日拉回昨日并补跑昨日回调（真实撤单）。
+                    if tick.dt.date() >= dt.date.today():
+                        with self._lock:
+                            self.latest[tick.code] = tick
+                        self._events.put(tick)
+                    else:
+                        self.logger.warn(
+                            "QMT_STALE_SNAPSHOT_SKIPPED 忽略非当日初始快照 "
+                            "%s tick=%s；等待实时行情。",
+                            jq_code,
+                            tick.dt,
+                        )
 
     def unsubscribe(self, codes: Iterable[str]) -> None:
         """取消订阅指定证券行情。

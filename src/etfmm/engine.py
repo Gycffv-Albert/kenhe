@@ -793,6 +793,16 @@ class RuntimeEngine:
     def _day_start(self, day: dt.date) -> None:
         if self.current_day == day:
             return
+        if self.current_day is not None and day < self.current_day:
+            # 过期 Tick（盘前 get_full_tick 昨日快照、断线重连补发）不允许
+            # 把交易日状态机拉回昨日，否则会补跑昨日回调并真实撤单。
+            self.logger.warn(
+                "STALE_TICK_DAY_SKIPPED 忽略过期 Tick 日期 tick_date=%s "
+                "current_day=%s；交易日不允许回退。",
+                day,
+                self.current_day,
+            )
+            return
         self.current_day = day
         previous = self.feed.previous_trading_date(day)
         self.context.previous_date = previous

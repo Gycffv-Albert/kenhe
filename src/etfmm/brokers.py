@@ -233,11 +233,18 @@ class PaperBroker(BrokerBase):
     def _fill_price(self, order: JQOrder, tick: TickSnapshot) -> float | None:
         limit = order.limit_price
         if order.is_buy:
+            if tick.a1_p <= 0:
+                # 缺卖盘（涨停/停牌）：无有效对手价，按不可成交处理，
+                # 避免用滑点价造出接近 0 的垃圾成交价。
+                return None
             if tick.current > limit and tick.a1_p > limit:
                 return None
             if limit > tick.a1_p:
                 return min(limit, tick.a1_p + self._slippage(order))
             return min(limit, tick.a1_p) if tick.a1_p <= limit else limit
+        if tick.b1_p <= 0:
+            # 缺买盘（跌停/停牌）：同理不可成交。
+            return None
         if tick.current < limit and tick.b1_p < limit:
             return None
         if limit < tick.b1_p:
@@ -276,8 +283,8 @@ class PaperBroker(BrokerBase):
         stock = self.subportfolios[0]
         if order.account_kind == "stock":
             pos = stock.long_positions.setdefault(order.security, Position())
-            fee = quantity * price * self.fee_rate
             if order.is_buy:
+                fee = quantity * price * self.fee_rate
                 stock.cash -= quantity * price + fee
                 old = pos.total_amount
                 new = old + quantity
@@ -289,6 +296,8 @@ class PaperBroker(BrokerBase):
                 quantity = min(quantity, pos.total_amount)
                 if quantity <= 0:
                     return
+                # 手续费按截断后的实际成交数量计提。
+                fee = quantity * price * self.fee_rate
                 stock.cash += quantity * price - fee
                 pos.total_amount -= quantity
                 pos.closeable_amount = pos.total_amount
@@ -841,7 +850,9 @@ class XtQuantBroker(BrokerBase):
         for _, target, longs, shorts in snapshots:
             target.long_positions = longs
             target.short_positions = shorts
-        if snapshots:
+        # 仅当全部账户都查询成功才刷新持仓时效戳：任一账户失败时，
+        # 该账户的持仓仍是旧快照，不能让过期保护（5 秒）失效。
+        if snapshots and len(snapshots) == len(account_targets):
             self._last_positions_success = stamp
         self.total_value = stock.total_value + futures.total_value
         self.available_cash = stock.available_cash + futures.available_cash
@@ -928,6 +939,9 @@ class XtQuantBroker(BrokerBase):
                         else "long"
                     ),
                     entrust_time=pd.Timestamp.now(),
+                    # 首次发现时以券商回报的已成交量初始化，避免把接管前
+                    # 发生的成交当作本次运行的新成交记入 fallback 成交流。
+                    filled=int(getattr(raw, "traded_volume", 0) or 0),
                     account_kind=("futures" if is_futures_code(code) else "stock"),
                 )
                 self.orders[order_id] = tracked
@@ -1114,6 +1128,7 @@ class XtQuantBroker(BrokerBase):
         order_type = self._order_type(security, side, delta)
         order_id = None
         last_error: Exception | None = None
+        outcome_unknown = False
         for attempt in range(2):
             try:
                 order_id = self.trader.order_stock(
@@ -1129,7 +1144,12 @@ class XtQuantBroker(BrokerBase):
             except Exception as exc:
                 last_error = exc
                 order_id = None
+                # 异常意味着委托结果未知：可能已被券商受理。自动重发会造成
+                # 重复下单，只有确定性拒绝（order_id < 0）才允许换类型重试。
+                outcome_unknown = True
             if order_id is not None and int(order_id) >= 0:
+                break
+            if outcome_unknown:
                 break
             if not is_close or attempt == 1:
                 break
@@ -1137,6 +1157,17 @@ class XtQuantBroker(BrokerBase):
             self._close_failures[key] = self._close_failures.get(key, 0) + 1
             order_type = self._order_type(security, side, delta)
         if order_id is None or int(order_id) < 0:
+            if outcome_unknown:
+                self.logger.error(
+                    "QMT_ORDER_OUTCOME_UNKNOWN 委托提交异常，结果未知，"
+                    "已放弃且不重发 security=%s delta=%d type=%s error=%s；"
+                    "请人工核对账户委托，防止重复下单。",
+                    security,
+                    delta,
+                    order_type,
+                    last_error,
+                )
+                return None
             suffix = (
                 f" error={last_error}"
                 if last_error is not None

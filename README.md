@@ -112,7 +112,7 @@ uv pip install --python $PythonExe -e .
 
 ### 报价模型
 
-1. 预处理 Tick：`bid > 0` 且 `ask >= bid` 才入缓存，缺失最新价时用中价，同时记录成交量、涨跌停与停牌标记。
+1. 预处理 Tick：双边有效盘口（`bid > 0` 且 `ask >= bid`）直接入缓存；单边盘口（涨跌停）与停牌 Tick 也入缓存用于风控观测，缺失边记 0（此时只撤单、不报价），缺失最新价时用双边中价或存留边，同时记录成交量、涨跌停与停牌标记。
 2. 公允价：微价 `micro = (bid × ask_volume + ask × bid_volume) / (bid_volume + ask_volume)`，再按指数平滑 `fair = (1 - α) × fair + α × micro`（`fair_ema_alpha`，默认 0.05）。
 3. 库存偏斜：`skew_scale_qty` 取 `inventory_skew_reference_fraction`（默认 5%）权益对应的股数，保留价 `reservation = fair × (1 - inventory_skew_bps × ratio × 1e-4)`，`ratio = (持仓 - 目标库存) / skew_scale_qty`。
 4. 半价差：`half = max(etf_tick, price × (fee_rate + minimum_edge_bps × half_spread_factor × 1e-4))`，手续费全额计入，只有最小边际利润被 `half_spread_factor` 缩放。

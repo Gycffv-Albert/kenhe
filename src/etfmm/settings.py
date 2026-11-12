@@ -127,8 +127,10 @@ class BrokerSettings(_Section):
     futures_multiplier: dict[str, float] = Field(
         default_factory=lambda: {"FG": 20.0, "MA": 10.0, "TA": 5.0}
     )
+    # xtconstant：51=部成、53=待撤 仍可继续成交，视为未完成；
+    # 52=部撤、54=已撤、55=废单为终态，不得视为未完成。
     open_order_statuses: set[int] = Field(
-        default_factory=lambda: {48, 49, 50, 51, 55, 255}
+        default_factory=lambda: {48, 49, 50, 51, 53, 255}
     )
     order_visibility_seconds: float = Field(default=5.0, gt=0)
     position_refresh_seconds: float = Field(default=5.0, gt=0)

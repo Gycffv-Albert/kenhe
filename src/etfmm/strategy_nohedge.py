@@ -339,6 +339,10 @@ def _start_day(context):
     g.exit_submitted = False
     g.invalid_tick_count = 0
     g.day_start = float(context.portfolio.total_value)
+    # 回撤熔断按“当日能否自动恢复：否”设计：峰值与 global_stop 每日重置，
+    # 否则一次 1.25% 峰值回撤会让策略此后每天开市即只减仓，直到重启进程。
+    g.peak_equity = g.day_start
+    g.global_stop = False
     q = _etf_qty(context)
     if q:
         g.day_stop = True
@@ -402,7 +406,17 @@ def _finite(value):
 def _store_tick(tick, now=None):
     bid = _finite(_tick_value(tick, ('b1_p', 'bid1_price', 'bidPrice')))
     ask = _finite(_tick_value(tick, ('a1_p', 'ask1_price', 'askPrice')))
-    if bid is None or ask is None or bid <= 0 or ask < bid:
+    # 双边有效盘口直接接受；单边盘口（涨跌停）与停牌 Tick 也接受，
+    # 缺失边记 0 交由 _quote_unavailable_reason 拦截报价，
+    # 否则涨跌停/停牌期间行情中断会误触发看门狗与撤单。
+    if (
+        bid is None
+        or ask is None
+        or bid < 0
+        or ask < 0
+        or (bid <= 0 and ask <= 0)
+        or (bid > 0 and ask > 0 and ask < bid)
+    ):
         count = int(getattr(g, 'invalid_tick_count', 0)) + 1
         g.invalid_tick_count = count
         if count == 1 or count % 200 == 0:
@@ -419,7 +433,13 @@ def _store_tick(tick, now=None):
         _tick_value(tick, ('current', 'last_price', 'lastPrice'))
     )
     if last is None or last <= 0:
-        last = (bid + ask) / 2.0
+        last = (
+            (bid + ask) / 2.0
+            if bid > 0 and ask > 0
+            else max(bid, ask)
+        )
+    if last <= 0:
+        return
     tick_at = _clock_from_tick(tick)
     g.latest = {
         'bid': bid,
@@ -489,6 +509,12 @@ def _quote_unavailable_reason(now):
         return 'missing'
     if g.latest.get('paused'):
         return 'paused'
+    if (
+        float(g.latest.get('bid', 0.0)) <= 0
+        or float(g.latest.get('ask', 0.0)) <= 0
+    ):
+        # 单边盘口（涨跌停/停牌）：保留行情观测但禁止双边报价。
+        return 'book'
     if _quote_age_seconds(now) > CFG['quote_max_age_seconds']:
         return 'stale'
     return None
@@ -857,7 +883,6 @@ def _maybe_resume_operational_exit(context, stopped, now):
         or not g.forced_exit
         or g.exit_reason not in (
             'position_stop',
-            'order_query',
             'session_break',
         )
         or not _quote_window(now)
@@ -904,8 +929,10 @@ def _liquidate(context):
                 or (now-stamp).total_seconds()
                 >= CFG['exit_order_ttl_seconds']
             )
-            if cancel_after is None or (
-                now >= cancel_after and exit_ttl_elapsed
+            # TTL 对所有撤单生效（含首次）：刚提交的清仓单若立即被撤，
+            # 会形成 0.25 秒一轮的撤单-重挂循环，反复丢失排队位置。
+            if exit_ttl_elapsed and (
+                cancel_after is None or now >= cancel_after
             ):
                 g.cancel_until[order_id] = now + dt.timedelta(
                     seconds=CFG['cancel_wait_seconds']
@@ -1392,17 +1419,28 @@ def _quote_side(
     )
 
 
+def _latest_mid():
+    """返回当前盘口的中间价；单边盘口用存留边，缺盘口返回 0.0。"""
+    if not g.latest:
+        return 0.0
+    bid = float(g.latest['bid'])
+    ask = float(g.latest['ask'])
+    if bid > 0 and ask > 0:
+        return (bid + ask) / 2.0
+    return max(bid, ask)
+
+
 def _append_history(now):
     if not g.latest:
         return
-    mid = (g.latest['bid'] + g.latest['ask']) / 2.0
+    mid = _latest_mid()
     bid_volume = g.latest['bid_volume']
     ask_volume = g.latest['ask_volume']
     total_volume = bid_volume + ask_volume
     micro = (
         (g.latest['bid'] * ask_volume + g.latest['ask'] * bid_volume)
         / total_volume
-        if total_volume > 0
+        if total_volume > 0 and g.latest['bid'] > 0 and g.latest['ask'] > 0
         else mid
     )
     g.history.append((now, mid, micro))
@@ -2449,7 +2487,7 @@ def handle_tick(context, tick):
     _store_tick(tick, now)
     tick_at = g.latest.get('event_at')
     if tick_at is not None:
-        mid = (g.latest['bid']+g.latest['ask'])/2.0
+        mid = _latest_mid()
         _record_mid_snapshot(tick_at, mid)
         _refresh_trade_markouts(now, mid)
     recovered_from_feed_stall = getattr(g, 'runtime_feed_stalled', False)
