@@ -1,12 +1,14 @@
+# ruff: noqa
+# fmt: off
 # -*- coding: utf-8 -*-
-"""159981 ETF-only market making for the MiniQMT xtquant runtime.
+"""159981 ETF 单腿做市的 MiniQMT xtquant 运行时策略。
 
-This strategy intentionally has no PCF, futures, short-sale, or hedge
-dependency. It can run with ETF Tick data only.
+策略不依赖 PCF、期货、做空或对冲，仅使用 ETF Tick 行情运行。
 
 CODE_VERSION=159981_NO_HEDGE_QMT_V12_UNCAPPED_EXIT
 """
 
+# JoinQuant 全局对象由 etfmm.engine 在加载策略时注入。
 from builtins import abs, any, max, min, round, sum
 import bisect
 import datetime as dt
@@ -37,7 +39,7 @@ CFG = {
     'history_seconds': 120,
     'daily_loss_fraction': 0.0025,
     'drawdown_fraction': 0.0125,
-    # Zero means every ETF Tick reaches the full decision pipeline.
+    # 取值为零时，每个 ETF Tick 都会进入完整决策流程。
     'process_interval_seconds': 0.0,
     'exit_process_interval_seconds': 0.25,
     'record_interval_seconds': 5.0,
@@ -68,10 +70,48 @@ CFG = {
     'markout_mid_tolerance_seconds': 2.0,
     'markout_snapshot_tolerance_seconds': 2.0,
     'watchdog_cancel_retry_seconds': 2.0,
+    'half_spread_factor': 0.5,
+    'history_grace_seconds': 60.0,
+    'log_throttle_seconds': 5.0,
+    # 同一决策原因（如订单查询阻塞）持续存在时的重复提醒间隔。
+    'decision_log_interval_seconds': 60.0,
+    'exit_cancel_alert_attempts': 3,
+    'adverse_ofi_clip': 3.0,
+    'adverse_live_markout_weight': 0.5,
+    'before_market_time': '09:10',
+    'break_exit_time': '11:25',
+    'close_exit_time': '14:45',
+    'close_cancel_time': '14:55',
+    'watchdog_start_time': '09:16',
+    'watchdog_morning_end': '11:30',
+    'watchdog_afternoon_start': '13:01',
+    'watchdog_afternoon_end': '15:00',
+    'watchdog_grid_minutes': 1,
+    'open_silence_until': '09:31',
+    'quote_open_time': '09:31',
+    'quote_morning_end': '11:25',
+    'quote_afternoon_start': '13:31',
+    'quote_afternoon_end': '14:45',
+    'session_morning_start': '09:15',
+    'session_morning_end': '11:30',
+    'session_afternoon_start': '13:00',
+    'session_afternoon_end': '15:00',
 }
+
+# 运行时覆盖项来自 config/settings.yaml；引擎会在模块主体执行前注入
+# STRATEGY_PARAMS。
+CFG.update(globals().get('STRATEGY_PARAMS') or {})
 
 
 def initialize(context):
+    """初始化策略全局状态和每日调度。
+
+    Args:
+        context: JoinQuant 兼容的运行时上下文。
+
+    Raises:
+        ValueError: 运行频率不是 Tick 时抛出。
+    """
     frequency = getattr(getattr(context, 'run_params', None), 'frequency', None)
     if frequency != 'tick':
         raise ValueError('请选择 Tick 模拟或 Tick 回测')
@@ -138,12 +178,31 @@ def initialize(context):
     g.last_adverse_diag_at = None
     g.adverse_state = None
     g.watchdog_last_cancel_at = None
+    g.decision_state = {}
+    g.exit_submitted = False
+    g.invalid_tick_count = 0
 
     _subscribe_codes([CFG['etf']])
-    run_daily(_before_market, time='09:10', reference_security=CFG['etf'])
-    run_daily(_request_break_exit, time='11:25', reference_security=CFG['etf'])
-    run_daily(_request_close_exit, time='14:45', reference_security=CFG['etf'])
-    run_daily(_cancel_for_close, time='14:55', reference_security=CFG['etf'])
+    run_daily(
+        _before_market,
+        time=CFG['before_market_time'],
+        reference_security=CFG['etf'],
+    )
+    run_daily(
+        _request_break_exit,
+        time=CFG['break_exit_time'],
+        reference_security=CFG['etf'],
+    )
+    run_daily(
+        _request_close_exit,
+        time=CFG['close_exit_time'],
+        reference_security=CFG['etf'],
+    )
+    run_daily(
+        _cancel_for_close,
+        time=CFG['close_cancel_time'],
+        reference_security=CFG['etf'],
+    )
     for watchdog_time in _watchdog_times():
         run_daily(
             _feed_watchdog,
@@ -151,7 +210,7 @@ def initialize(context):
             reference_security=CFG['etf'],
         )
     log.info(
-        'CODE_VERSION=%s venue=QMT assets=ETF_ONLY '
+        'STRATEGY_START 策略启动 CODE_VERSION=%s venue=QMT assets=ETF_ONLY '
         'futures=NONE pcf=NONE soft_inventory=OFF '
         'max_inventory_notional=%.2f max_order_notional=%.2f exit_notional_cap=OFF',
         CODE_VERSION,
@@ -173,12 +232,58 @@ def _clock(context):
     )
 
 
+def _decision_log(key, reason, message, *args, level='info', repeat_seconds=None):
+    """只在决策原因变化时输出日志，必要时按间隔重复提醒。
+
+    Args:
+        key: 决策点标识，同一关键点共用一个状态槽。
+        reason: 当前决策原因；与上次相同时默认不再输出。
+        message: 百分号格式化的日志模板。
+        *args: 日志模板参数。
+        level: ``info``/``warning``/``error``。
+        repeat_seconds: 原因不变时的重复提醒间隔；None 表示不重复。
+    """
+    state = getattr(g, 'decision_state', None)
+    if state is None:
+        state = {}
+        g.decision_state = state
+    now_wall = dt.datetime.now()
+    previous = state.get(key)
+    if previous is not None:
+        previous_reason, previous_at = previous
+        if previous_reason == reason:
+            if repeat_seconds is None:
+                return
+            if (now_wall-previous_at).total_seconds() < repeat_seconds:
+                return
+    state[key] = (reason, now_wall)
+    writer = {
+        'warning': log.warn,
+        'error': log.error,
+    }.get(level, log.info)
+    writer(message, *args)
+
+
+def _reset_decision(*keys):
+    """清除决策日志状态，使下一次进入该状态时重新输出。"""
+    state = getattr(g, 'decision_state', None)
+    if not state:
+        return
+    for key in keys:
+        state.pop(key, None)
+
+
 def _subscribe_codes(codes):
     for code in codes:
         subscribe(code, 'tick')
 
 
 def before_trading_start(context):
+    """在每个交易日开始前重置策略状态。
+
+    Args:
+        context: JoinQuant 兼容的运行时上下文。
+    """
     _start_day(context)
 
 
@@ -231,14 +336,31 @@ def _start_day(context):
     g.last_adverse_diag_at = None
     g.adverse_state = None
     g.watchdog_last_cancel_at = None
+    g.decision_state = {}
+    g.exit_submitted = False
+    g.invalid_tick_count = 0
     g.day_start = float(context.portfolio.total_value)
     q = _etf_qty(context)
     if q:
         g.day_stop = True
         g.forced_exit = True
         g.exit_reason = 'carry'
-        log.warn('检测到隔夜ETF库存 %d；今天只减仓。', q)
-    log.info('%s ETF_ONLY day_start=%.2f', day, g.day_start)
+        log.warn(
+            '%s ETF_CARRY_INVENTORY 检测到隔夜ETF库存 q=%d sellable=%d；'
+            '今天只减仓，不新开买入。',
+            now.strftime('%H:%M:%S'),
+            q,
+            _sellable(context),
+        )
+    log.info(
+        '%s ETF_ONLY 日启动 day_start=%.2f available_cash=%.2f q=%d '
+        'global_stop=%s',
+        day,
+        g.day_start,
+        float(context.portfolio.available_cash),
+        q,
+        g.global_stop,
+    )
 
 
 def _position(context):
@@ -282,6 +404,17 @@ def _store_tick(tick, now=None):
     bid = _finite(_tick_value(tick, ('b1_p', 'bid1_price', 'bidPrice')))
     ask = _finite(_tick_value(tick, ('a1_p', 'ask1_price', 'askPrice')))
     if bid is None or ask is None or bid <= 0 or ask < bid:
+        count = int(getattr(g, 'invalid_tick_count', 0)) + 1
+        g.invalid_tick_count = count
+        if count == 1 or count % 200 == 0:
+            stamp = now or _clock_from_tick(tick) or dt.datetime.now()
+            log.warn(
+                '%s ETF_TICK_INVALID 无效盘口 Tick 已忽略 count=%d bid=%s ask=%s',
+                stamp.strftime('%H:%M:%S'),
+                count,
+                bid,
+                ask,
+            )
         return
     last = _finite(
         _tick_value(tick, ('current', 'last_price', 'lastPrice'))
@@ -351,19 +484,19 @@ def _quote_age_seconds(now):
     return max(event_age, wall_age)
 
 
+def _quote_unavailable_reason(now):
+    """返回当前不可报价的原因；行情可用时返回 None。"""
+    if not g.latest:
+        return 'missing'
+    if g.latest.get('paused'):
+        return 'paused'
+    if _quote_age_seconds(now) > CFG['quote_max_age_seconds']:
+        return 'stale'
+    return None
+
+
 def _fresh_quote(now):
-    if not g.latest or g.latest.get('paused'):
-        return False
-    age = _quote_age_seconds(now)
-    if age > CFG['quote_max_age_seconds']:
-        log.warn(
-            '%s ETF_QUOTE_STALE age=%.3fs max=%.3fs',
-            now.strftime('%H:%M:%S'),
-            age,
-            CFG['quote_max_age_seconds'],
-        )
-        return False
-    return True
+    return _quote_unavailable_reason(now) is None
 
 
 def _tick_code(tick):
@@ -371,17 +504,24 @@ def _tick_code(tick):
     return str(value).upper()
 
 
+def _cfg_time(key):
+    parts = str(CFG[key]).split(':')
+    seconds = int(parts[2]) if len(parts) > 2 else 0
+    return dt.time(int(parts[0]), int(parts[1]), seconds)
+
+
 def _watchdog_times():
     values = []
+    step = dt.timedelta(minutes=CFG['watchdog_grid_minutes'])
     for start, end in (
-        (dt.time(9, 16), dt.time(11, 30)),
-        (dt.time(13, 1), dt.time(15, 0)),
+        (_cfg_time('watchdog_start_time'), _cfg_time('watchdog_morning_end')),
+        (_cfg_time('watchdog_afternoon_start'), _cfg_time('watchdog_afternoon_end')),
     ):
         cursor = dt.datetime.combine(dt.date(2000, 1, 1), start)
         boundary = dt.datetime.combine(dt.date(2000, 1, 1), end)
         while cursor < boundary:
             values.append(cursor.strftime('%H:%M'))
-            cursor += dt.timedelta(minutes=1)
+            cursor += step
     return tuple(values)
 
 
@@ -392,7 +532,7 @@ def _feed_watchdog(context):
     if not _quote_window(now) and not g.forced_exit:
         return
     if not g.latest:
-        if now.time() < dt.time(9, 31):
+        if now.time() < _cfg_time('open_silence_until'):
             return
         age = float('inf')
     else:
@@ -402,8 +542,8 @@ def _feed_watchdog(context):
     if not getattr(g, 'runtime_feed_stalled', False):
         g.runtime_feed_stalled = True
         log.error(
-            '%s FEED_WATCHDOG_STALL age=%.3fs max=%.3fs; '
-            'starting cancellation retries.',
+            '%s FEED_WATCHDOG_STALL 行情看门狗检测到停滞 '
+            'age=%.3fs max=%.3fs；开始重试撤单。',
             now.strftime('%H:%M:%S'),
             age,
             CFG['quote_max_age_seconds'],
@@ -421,29 +561,41 @@ def _feed_watchdog(context):
 def _session(clock):
     value = clock.time()
     return (
-        dt.time(9, 15) <= value < dt.time(11, 30)
-        or dt.time(13, 0) <= value < dt.time(15, 0)
+        _cfg_time('session_morning_start') <= value < _cfg_time('session_morning_end')
+        or _cfg_time('session_afternoon_start') <= value < _cfg_time('session_afternoon_end')
     )
 
 
 def _quote_window(clock):
     value = clock.time()
     return (
-        dt.time(9, 31) <= value < dt.time(11, 25)
-        or dt.time(13, 31) <= value < dt.time(14, 45)
+        _cfg_time('quote_open_time') <= value < _cfg_time('quote_morning_end')
+        or _cfg_time('quote_afternoon_start') <= value < _cfg_time('quote_afternoon_end')
     )
 
 
 def _request_break_exit(context):
     g.forced_exit = True
     g.exit_reason = g.exit_reason or 'session_break'
-    log.warn('ETF午间退出窗口；只减仓。')
+    log.warn(
+        '%s ETF_BREAK_EXIT 午间退出窗口 q=%d sellable=%d reason=%s；只减仓。',
+        _clock(context).strftime('%H:%M:%S'),
+        _etf_qty(context),
+        _sellable(context),
+        g.exit_reason,
+    )
 
 
 def _request_close_exit(context):
     g.forced_exit = True
     g.exit_reason = g.exit_reason or 'close'
-    log.warn('ETF尾盘退出窗口；只减仓。')
+    log.warn(
+        '%s ETF_CLOSE_EXIT 尾盘退出窗口 q=%d sellable=%d reason=%s；只减仓。',
+        _clock(context).strftime('%H:%M:%S'),
+        _etf_qty(context),
+        _sellable(context),
+        g.exit_reason,
+    )
 
 
 def _cancel_for_close(context):
@@ -452,7 +604,7 @@ def _cancel_for_close(context):
 
 def _normalize_orders(raw):
     if raw is None:
-        raise RuntimeError('order query returned None')
+        raise RuntimeError('订单查询返回空对象')
     orders = []
     if hasattr(raw, 'items'):
         for key, order in raw.items():
@@ -491,19 +643,31 @@ def _open_orders():
         last_log = getattr(g, 'last_order_query_error_at', None)
         now_wall = dt.datetime.now()
         if (last_log is None
-                or (now_wall-last_log).total_seconds() >= 5.0):
+                or (now_wall-last_log).total_seconds()
+                >= CFG['log_throttle_seconds']):
             log.error(
-                'ETF_ORDER_QUERY_FAILED count=%d error=%s; '
-                'using last known order snapshot',
+                'ETF_ORDER_QUERY_FAILED 订单查询失败 count=%d error=%s；'
+                '继续使用上次订单快照',
                 g.order_query_failures,
                 exc,
             )
             g.last_order_query_error_at = now_wall
         return list(getattr(g, 'last_open_orders', []))
+    previous_failures = int(getattr(g, 'order_query_failures', 0))
+    previous_unknown = bool(getattr(g, 'order_query_unknown', False))
     g.order_query_failures = 0
     g.order_query_unknown = False
     g.last_order_query_ok = True
     g.last_open_orders = list(orders)
+    if previous_failures or previous_unknown:
+        log.warn(
+            '%s ETF_ORDER_QUERY_RECOVERED 订单查询恢复 failures=%d '
+            'unknown=%s open=%d；报价限制解除。',
+            dt.datetime.now().strftime('%H:%M:%S'),
+            previous_failures,
+            previous_unknown,
+            len(orders),
+        )
     return orders
 
 
@@ -521,11 +685,12 @@ def _all_orders():
         now_wall = dt.datetime.now()
         if (
             last_log is None
-            or (now_wall-last_log).total_seconds() >= 5.0
+            or (now_wall-last_log).total_seconds()
+            >= CFG['log_throttle_seconds']
         ):
             log.error(
-                'ETF_ORDER_HISTORY_QUERY_FAILED error=%s; '
-                'trade direction may remain unresolved.',
+                'ETF_ORDER_HISTORY_QUERY_FAILED 历史订单查询失败 error=%s；'
+                '成交方向可能暂时无法确定。',
                 exc,
             )
             g.last_order_history_error_at = now_wall
@@ -614,14 +779,26 @@ def _cleanup_orders(now):
 
 
 def _cancel_all(etf_only=False):
+    targets = []
     for order in list(_open_orders()):
         if etf_only and _order_security(order) != CFG['etf']:
             continue
+        targets.append(order)
+    if targets:
+        _decision_log(
+            'cancel_all',
+            '%s:%d' % (bool(etf_only), len(targets)),
+            'ETF_CANCEL_ALL 撤销全部挂单 etf_only=%s count=%d',
+            etf_only,
+            len(targets),
+            repeat_seconds=CFG['decision_log_interval_seconds'],
+        )
+    for order in targets:
         try:
             cancel_order(order)
         except Exception as exc:
             log.error(
-                'ETF_CANCEL_FAILED order_id=%s error=%s',
+                'ETF_CANCEL_FAILED 撤单失败 order_id=%s error=%s',
                 _order_id(order),
                 exc,
             )
@@ -646,12 +823,30 @@ def _max_order_qty(price):
 def _risk_stop(context):
     equity = float(context.portfolio.total_value)
     g.peak_equity = max(g.peak_equity, equity)
-    if equity <= g.day_start * (1.0 - CFG['daily_loss_fraction']):
+    if not g.day_stop and equity <= g.day_start * (1.0 - CFG['daily_loss_fraction']):
         g.day_stop = True
         g.exit_reason = g.exit_reason or 'daily_loss'
-    if equity <= g.peak_equity * (1.0 - CFG['drawdown_fraction']):
+        log.error(
+            '%s ETF_DAY_STOP 触发当日亏损停止 equity=%.2f day_start=%.2f '
+            'loss_bp=%.1f limit=%.2f；转为只减仓。',
+            _clock(context).strftime('%H:%M:%S'),
+            equity,
+            g.day_start,
+            (equity/g.day_start-1.0)*10000.0,
+            g.day_start * (1.0 - CFG['daily_loss_fraction']),
+        )
+    if not g.global_stop and equity <= g.peak_equity * (1.0 - CFG['drawdown_fraction']):
         g.global_stop = True
         g.exit_reason = g.exit_reason or 'drawdown'
+        log.error(
+            '%s ETF_DRAWDOWN_STOP 触发回撤停止 equity=%.2f peak=%.2f '
+            'drawdown_bp=%.1f limit=%.2f；转为只减仓。',
+            _clock(context).strftime('%H:%M:%S'),
+            equity,
+            g.peak_equity,
+            (equity/g.peak_equity-1.0)*10000.0,
+            g.peak_equity * (1.0 - CFG['drawdown_fraction']),
+        )
     if g.day_stop or g.global_stop:
         g.forced_exit = True
     return g.day_stop or g.global_stop
@@ -677,7 +872,7 @@ def _maybe_resume_operational_exit(context, stopped, now):
     g.position_stop_since = None
     g.position_stop_active = False
     log.info(
-        '%s ETF_OPERATIONAL_EXIT_CLEARED reason=%s; resuming quotes.',
+        '%s ETF_OPERATIONAL_EXIT_CLEARED 操作型退出已解除 reason=%s；恢复报价。',
         now.strftime('%H:%M:%S'),
         previous_reason,
     )
@@ -690,9 +885,14 @@ def _liquidate(context):
         g.exit_started_at = now
     active = _open_orders()
     if not getattr(g, 'last_order_query_ok', False):
-        log.error(
-            '%s ETF_EXIT_WAIT_ORDER_QUERY; no new exit order submitted.',
+        _decision_log(
+            'exit_block',
+            'order_query',
+            '%s ETF_EXIT_WAIT_ORDER_QUERY 等待订单查询；'
+            '暂不提交新的退出委托。',
             now.strftime('%H:%M:%S'),
+            level='error',
+            repeat_seconds=CFG['exit_alert_interval_seconds'],
         )
         return
     if active:
@@ -716,14 +916,23 @@ def _liquidate(context):
                     g.exit_cancel_attempts = int(
                         getattr(g, 'exit_cancel_attempts', 0)
                     ) + 1
+                    log.info(
+                        '%s ETF_EXIT_CANCEL 退出阶段撤单 order_id=%s '
+                        'remaining=%d attempts=%d',
+                        now.strftime('%H:%M:%S'),
+                        order_id,
+                        _order_remaining(active_order),
+                        g.exit_cancel_attempts,
+                    )
                 except Exception as exc:
                     log.error(
-                        'ETF_EXIT_CANCEL_FAILED order_id=%s error=%s',
+                        'ETF_EXIT_CANCEL_FAILED 退出阶段撤单失败 '
+                        'order_id=%s error=%s',
                         order_id,
                         exc,
                     )
         if (
-            g.exit_cancel_attempts >= 3
+            g.exit_cancel_attempts >= CFG['exit_cancel_alert_attempts']
             and (
                 g.exit_last_alert_at is None
                 or (now-g.exit_last_alert_at).total_seconds()
@@ -731,8 +940,8 @@ def _liquidate(context):
             )
         ):
             log.error(
-                '%s ETF_EXIT_CANCEL_ESCALATE active=%d attempts=%d; '
-                'not submitting a duplicate sell while order state is unconfirmed.',
+                '%s ETF_EXIT_CANCEL_ESCALATE 撤单升级 active=%d attempts=%d；'
+                '订单状态未确认，不重复提交卖出委托。',
                 now.strftime('%H:%M:%S'),
                 len(active),
                 g.exit_cancel_attempts,
@@ -744,7 +953,8 @@ def _liquidate(context):
             >= CFG['exit_alert_interval_seconds']
         ):
             log.error(
-                '%s ETF_EXIT_WAIT_CANCEL active=%d elapsed=%.1fs',
+                '%s ETF_EXIT_WAIT_CANCEL 等待撤单完成 '
+                'active=%d elapsed=%.1fs',
                 now.strftime('%H:%M:%S'),
                 len(active),
                 (now-g.exit_started_at).total_seconds(),
@@ -753,29 +963,63 @@ def _liquidate(context):
         return
     q = _etf_qty(context)
     if q <= 0:
+        if getattr(g, 'exit_submitted', False):
+            elapsed = (
+                (now-g.exit_started_at).total_seconds()
+                if g.exit_started_at is not None
+                else 0.0
+            )
+            log.info(
+                '%s ETF_EXIT_COMPLETE 退出完成 reason=%s elapsed=%.1fs',
+                now.strftime('%H:%M:%S'),
+                g.exit_reason,
+                elapsed,
+            )
+            g.exit_submitted = False
         g.exit_started_at = None
         g.exit_blocked_since = None
         g.exit_cancel_attempts = 0
         g.position_stop_active = False
         return
     if getattr(g, 'order_query_unknown', False):
-        log.error(
-            '%s ETF_EXIT_BLOCKED q=%d reason=order_query_unknown; '
-            'duplicate liquidation is unsafe.',
+        _decision_log(
+            'exit_block',
+            'order_query_unknown',
+            '%s ETF_EXIT_BLOCKED 退出被阻止 q=%d '
+            'reason=order_query_unknown；订单状态未知时重复清仓不安全。',
             now.strftime('%H:%M:%S'),
             q,
+            level='error',
+            repeat_seconds=CFG['exit_alert_interval_seconds'],
         )
         return
     quote = g.latest
     if not quote:
-        log.error(
-            '%s ETF_EXIT_BLOCKED q=%d reason=missing_quote exit_reason=%s',
+        _decision_log(
+            'exit_block',
+            'missing_quote',
+            '%s ETF_EXIT_BLOCKED 退出被阻止 q=%d reason=missing_quote '
+            'exit_reason=%s',
             now.strftime('%H:%M:%S'),
             q,
             g.exit_reason,
+            level='error',
+            repeat_seconds=CFG['exit_alert_interval_seconds'],
         )
         return
-    if not _fresh_quote(now):
+    quote_state = _quote_unavailable_reason(now)
+    if quote_state is not None:
+        _decision_log(
+            'exit_block',
+            'quote_%s' % quote_state,
+            '%s ETF_EXIT_WAIT_QUOTE 等待有效行情 state=%s age=%.3fs；'
+            '暂不提交退出委托。',
+            now.strftime('%H:%M:%S'),
+            quote_state,
+            _quote_age_seconds(now),
+            level='warning',
+            repeat_seconds=CFG['exit_alert_interval_seconds'],
+        )
         return
     amount = min(q, _sellable(context))
     if amount <= 0:
@@ -785,8 +1029,8 @@ def _liquidate(context):
             >= CFG['exit_alert_interval_seconds']
         ):
             log.error(
-                '%s ETF_EXIT_BLOCKED q=%d sellable=%d reason=%s; '
-                'check T+1, frozen shares, or account query state.',
+                '%s ETF_EXIT_BLOCKED 退出被阻止 q=%d sellable=%d reason=%s；'
+                '请检查 T+1、冻结数量或账户查询状态。',
                 now.strftime('%H:%M:%S'),
                 q,
                 _sellable(context),
@@ -810,12 +1054,22 @@ def _liquidate(context):
     )
     _remember(submitted, _clock(context), limit)
     if submitted is None:
-        log.error('ETF_EXIT_REJECT q=%d amount=%d limit=%.6f',
-                  q, amount, limit)
+        log.error(
+            'ETF_EXIT_REJECT 退出委托被拒绝 q=%d amount=%d limit=%.6f',
+            q,
+            amount,
+            limit,
+        )
     else:
         g.exit_cancel_attempts = 0
-        log.warn('ETF_EXIT q=%d amount=%d limit=%.6f reason=%s',
-                 q, amount, limit, g.exit_reason)
+        g.exit_submitted = True
+        log.warn(
+            'ETF_EXIT 提交退出委托 q=%d amount=%d limit=%.6f reason=%s',
+            q,
+            amount,
+            limit,
+            g.exit_reason,
+        )
 
 
 def _quote_side(
@@ -827,16 +1081,24 @@ def _quote_side(
     active_orders=None,
 ):
     security = CFG['etf']
+    side = '买入' if buy else '卖出'
+    side_key = 'buy' if buy else 'sell'
     now = _clock(context)
+    stamp = now.strftime('%H:%M:%S')
     if active_orders is None:
         active_orders, query_ok = _open_orders_snapshot()
     else:
         query_ok = bool(getattr(g, 'last_order_query_ok', False))
     if not query_ok:
-        log.error(
-            '%s ETF_QUOTE_BLOCKED_ORDER_QUERY side=%s; no order submitted.',
-            now.strftime('%H:%M:%S'),
-            'buy' if buy else 'sell',
+        _decision_log(
+            ('quote_blocked', side_key),
+            'order_query',
+            '%s ETF_QUOTE_BLOCKED_ORDER_QUERY 订单查询不可用 side=%s；'
+            '暂不提交委托。',
+            stamp,
+            side,
+            level='error',
+            repeat_seconds=CFG['decision_log_interval_seconds'],
         )
         return
     active = [
@@ -846,6 +1108,14 @@ def _quote_side(
     ]
     quote = g.latest
     if not quote:
+        _decision_log(
+            ('quote_skip', side_key),
+            'no_quote',
+            '%s ETF_QUOTE_SKIP 无盘口行情 side=%s；暂不提交委托。',
+            stamp,
+            side,
+            repeat_seconds=CFG['decision_log_interval_seconds'],
+        )
         return
     mid = (quote['bid'] + quote['ask']) / 2.0
     if buy:
@@ -855,6 +1125,15 @@ def _quote_side(
             limit = _order_limit(active_order)
             if limit is None or limit <= 0:
                 amount = 0
+                _decision_log(
+                    ('quote_skip', side_key),
+                    'active_limit_unknown',
+                    '%s ETF_QUOTE_SKIP 挂单价格未知 side=%s；'
+                    '先确认订单状态再报价。',
+                    stamp,
+                    side,
+                    repeat_seconds=CFG['decision_log_interval_seconds'],
+                )
                 break
             reserved_notional += _order_remaining(active_order) * max(mid, limit)
         inventory_room -= reserved_notional
@@ -862,11 +1141,11 @@ def _quote_side(
             amount = 0
     for active_order in active:
         order_id = _order_id(active_order)
-        stamp, old_price = g.orders.get(order_id, (None, float('nan')))
+        stamp_at, old_price = g.orders.get(order_id, (None, float('nan')))
         age = (
             float('inf')
-            if stamp is None
-            else max(0.0, (now - stamp).total_seconds())
+            if stamp_at is None
+            else max(0.0, (now - stamp_at).total_seconds())
         )
         if not buy and risk_reduction and np.isfinite(old_price):
             repricing = (
@@ -880,24 +1159,70 @@ def _quote_side(
                 and abs(old_price - price)
                 >= CFG['quote_reprice_ticks'] * CFG['etf_tick']
             )
-        if (
-            amount <= 0
-            or _order_remaining(active_order) > amount
-            or repricing
-            or age >= CFG['quote_ttl_seconds']
-        ):
-            g.cancel_until[order_id] = now + dt.timedelta(
-                seconds=CFG['cancel_wait_seconds']
+        cancel_reason = None
+        if amount <= 0:
+            cancel_reason = 'target_zero'
+        elif _order_remaining(active_order) > amount:
+            cancel_reason = 'downsize'
+        elif repricing:
+            cancel_reason = 'reprice'
+        elif age >= CFG['quote_ttl_seconds']:
+            cancel_reason = 'ttl'
+        if cancel_reason is None:
+            continue
+        g.cancel_until[order_id] = now + dt.timedelta(
+            seconds=CFG['cancel_wait_seconds']
+        )
+        try:
+            cancel_order(active_order)
+            log.info(
+                '%s ETF_QUOTE_CANCEL 撤销报价 side=%s order_id=%s reason=%s '
+                'order_price=%.6f target_price=%.6f remaining=%d age=%.1fs',
+                stamp,
+                side,
+                order_id,
+                cancel_reason,
+                old_price,
+                price,
+                _order_remaining(active_order),
+                age,
             )
-            try:
-                cancel_order(active_order)
-            except Exception:
-                pass
-            return
+        except Exception as exc:
+            log.error(
+                'ETF_QUOTE_CANCEL_FAILED 报价撤单失败 side=%s order_id=%s '
+                'error=%s',
+                side,
+                order_id,
+                exc,
+            )
+        return
     if active or any(until > now for until in g.cancel_until.values()):
+        _decision_log(
+            ('quote_wait', side_key),
+            'active' if active else 'cooldown',
+            '%s ETF_QUOTE_WAIT 等待挂单状态确认 side=%s active=%d '
+            'pending_cancel=%d；不重复下单。',
+            stamp,
+            side,
+            len(active),
+            sum(1 for until in g.cancel_until.values() if until > now),
+            repeat_seconds=CFG['decision_log_interval_seconds'],
+        )
         return
+    _reset_decision(('quote_wait', side_key))
     if amount <= 0:
+        _decision_log(
+            ('quote_skip', side_key),
+            'target_zero',
+            '%s ETF_QUOTE_SKIP 目标报价量为零 side=%s price=%.6f；'
+            '趋势/逆向选择/库存限制所致。',
+            stamp,
+            side,
+            price,
+            repeat_seconds=CFG['decision_log_interval_seconds'],
+        )
         return
+    _reset_decision(('quote_skip', side_key))
     if buy or risk_reduction:
         price = min(price, quote['bid'])
     else:
@@ -910,6 +1235,15 @@ def _quote_side(
             continue
         other = _order_limit(other_order)
         if other is None:
+            _decision_log(
+                ('quote_skip', side_key),
+                'opposite_limit_unknown',
+                '%s ETF_QUOTE_SKIP 对手方向挂单价格未知 side=%s；'
+                '暂不提交委托。',
+                stamp,
+                side,
+                repeat_seconds=CFG['decision_log_interval_seconds'],
+            )
             return
         if not buy and risk_reduction:
             other_id = _order_id(other_order)
@@ -921,27 +1255,110 @@ def _quote_side(
             except Exception:
                 pass
             return
-        price = (
+        guarded = (
             min(price, other - CFG['etf_tick'])
             if buy
             else max(price, other + CFG['etf_tick'])
         )
+        if guarded != price:
+            _decision_log(
+                ('quote_opposite', side_key),
+                'spread_guard',
+                '%s ETF_QUOTE_SPREAD_GUARD 反向挂单价差保护 side=%s '
+                'price=%.6f->%.6f opposite=%.6f',
+                stamp,
+                side,
+                price,
+                guarded,
+                other,
+            )
+            price = guarded
     price = _round_price(price, buy)
+    amount_before_cap = amount
     amount = min(amount, _max_order_qty(price))
+    if amount < amount_before_cap:
+        _decision_log(
+            ('quote_cap', side_key),
+            'max_order_notional',
+            '%s ETF_QUOTE_CAP 单笔金额上限 side=%s amount=%d->%d '
+            'price=%.6f max_notional=%.2f',
+            stamp,
+            side,
+            int(amount_before_cap),
+            int(amount),
+            price,
+            CFG['max_order_notional'],
+            repeat_seconds=CFG['decision_log_interval_seconds'],
+        )
     if amount <= 0:
+        _decision_log(
+            ('quote_skip', side_key),
+            'max_qty_zero',
+            '%s ETF_QUOTE_SKIP 价格过高导致可报数量为零 side=%s price=%.6f',
+            stamp,
+            side,
+            price,
+            repeat_seconds=CFG['decision_log_interval_seconds'],
+        )
         return
     if buy:
         cash = float(context.subportfolios[0].available_cash)
-        amount = min(
-            amount,
-            max(0.0, inventory_room) / max(mid, price),
-            int(cash / (price * (1.0 + CFG['fee'])) / CFG['etf_lot'])
-            * CFG['etf_lot'],
-        )
+        cash_qty = int(
+            cash / (price * (1.0 + CFG['fee'])) / CFG['etf_lot']
+        ) * CFG['etf_lot']
+        room_qty = max(0.0, inventory_room) / max(mid, price)
+        capped = min(amount, room_qty, cash_qty)
+        if capped < amount:
+            _decision_log(
+                ('quote_cap', side_key),
+                'inventory_room' if room_qty <= cash_qty else 'cash',
+                '%s ETF_QUOTE_CAP 买入额度受限 side=%s reason=%s '
+                'amount=%d->%d inventory_room=%.2f room_qty=%.0f '
+                'cash=%.2f cash_qty=%d price=%.6f',
+                stamp,
+                side,
+                'inventory_room' if room_qty <= cash_qty else 'cash',
+                int(amount),
+                int(capped),
+                inventory_room,
+                room_qty,
+                cash,
+                cash_qty,
+                price,
+                repeat_seconds=CFG['decision_log_interval_seconds'],
+            )
+        amount = capped
     else:
-        amount = min(amount, _sellable(context))
+        sellable = _sellable(context)
+        if sellable < amount:
+            _decision_log(
+                ('quote_cap', side_key),
+                'sellable',
+                '%s ETF_QUOTE_CAP 卖出数量受限 side=%s amount=%d->%d '
+                'sellable=%d',
+                stamp,
+                side,
+                int(amount),
+                int(min(amount, sellable)),
+                sellable,
+                repeat_seconds=CFG['decision_log_interval_seconds'],
+            )
+        amount = min(amount, sellable)
     amount = int(amount / CFG['etf_lot']) * CFG['etf_lot']
     if amount <= 0:
+        _decision_log(
+            ('quote_skip', side_key),
+            'lot_rounding',
+            '%s ETF_QUOTE_SKIP 数量取整后为零 side=%s cash=%.2f '
+            'inventory_room=%.2f sellable=%d price=%.6f',
+            stamp,
+            side,
+            float(context.subportfolios[0].available_cash),
+            inventory_room if buy else 0.0,
+            _sellable(context),
+            price,
+            repeat_seconds=CFG['decision_log_interval_seconds'],
+        )
         return
     submitted = order(
         security,
@@ -952,18 +1369,23 @@ def _quote_side(
     _remember(submitted, now, price)
     if submitted is None:
         log.warn(
-            '%s ETF_ORDER_REJECT side=%s price=%.6f amount=%d',
-            now.strftime('%H:%M:%S'),
-            'buy' if buy else 'sell',
+            '%s ETF_ORDER_REJECT 委托被拒绝 side=%s price=%.6f amount=%d',
+            stamp,
+            side,
             price,
             amount,
         )
         return
     g.last_submitted_price['buy' if buy else 'sell'] = float(price)
+    _reset_decision(
+        ('quote_skip', side_key),
+        ('quote_cap', side_key),
+        ('quote_wait', side_key),
+    )
     log.info(
-        '%s ETF_QUOTE side=%s price=%.6f amount=%d bid=%.6f ask=%.6f',
-        now.strftime('%H:%M:%S'),
-        'buy' if buy else 'sell',
+        '%s ETF_QUOTE 提交报价 side=%s price=%.6f amount=%d bid=%.6f ask=%.6f',
+        stamp,
+        side,
         price,
         amount,
         quote['bid'],
@@ -1044,9 +1466,9 @@ def _mid_history_keep_seconds():
         int(value) for value in CFG['adverse_markout_horizons']
     )
     return max(
-        max(horizons) if horizons else 60,
+        max(horizons) if horizons else CFG['adverse_markout_horizons'][-1],
         int(CFG['adverse_live_window_seconds']),
-    )+60.0
+    )+CFG['history_grace_seconds']
 
 
 def _record_mid_snapshot(event_time, mid):
@@ -1118,11 +1540,12 @@ def _query_trade_records():
         last_log = getattr(g, 'last_trade_query_error_at', None)
         if (
             last_log is None
-            or (now_wall-last_log).total_seconds() >= 5.0
+            or (now_wall-last_log).total_seconds()
+            >= CFG['log_throttle_seconds']
         ):
             log.error(
-                'TRADE_QUERY_FAILED count=%d error=%s; '
-                'no inventory delta will be treated as a fill.',
+                'TRADE_QUERY_FAILED 成交查询失败 count=%d error=%s；'
+                '不会把库存变化直接视为成交。',
                 g.trade_query_failures,
                 exc,
             )
@@ -1216,8 +1639,8 @@ def _ingest_trade_events(now, mid):
         if side is None:
             if trade_id not in unresolved:
                 log.error(
-                    'TRADE_DIRECTION_UNRESOLVED trade_id=%s order_id=%s; '
-                    'trade will be retried, not counted.',
+                    'TRADE_DIRECTION_UNRESOLVED 成交方向未确定 '
+                    'trade_id=%s order_id=%s；该成交将重试，暂不计入。',
                     trade_id,
                     _tick_value(trade, ('order_id',), ''),
                 )
@@ -1225,7 +1648,8 @@ def _ingest_trade_events(now, mid):
             continue
         if event_time is None:
             log.error(
-                'TRADE_TIME_INVALID trade_id=%s value=%s; trade dropped.',
+                'TRADE_TIME_INVALID 成交时间无效 '
+                'trade_id=%s value=%s；该成交已丢弃。',
                 trade_id,
                 raw_time,
             )
@@ -1235,7 +1659,8 @@ def _ingest_trade_events(now, mid):
             event_time-now
         ).total_seconds() > CFG['markout_mid_tolerance_seconds']:
             log.error(
-                'TRADE_TIME_FUTURE trade_id=%s value=%s; trade dropped.',
+                'TRADE_TIME_FUTURE 成交时间晚于当前时间 '
+                'trade_id=%s value=%s；该成交已丢弃。',
                 trade_id,
                 raw_time,
             )
@@ -1272,6 +1697,16 @@ def _ingest_trade_events(now, mid):
         events.append(event)
         added.append(event)
         seen.add(trade_id)
+        log.warn(
+            'ETF_FILL 成交回报 side=%s qty=%d price=%.6f mid=%.6f '
+            'spread_capture_bp=%.2f order_id=%s',
+            side,
+            amount,
+            float(price),
+            fill_mid if fill_mid is not None else 0.0,
+            float(spread_capture) if spread_capture is not None else 0.0,
+            _tick_value(trade, ('order_id',), ''),
+        )
     g.adverse_fill_events = events
     return added
 
@@ -1367,10 +1802,13 @@ def _update_adverse_selection(now, q, mid, trend_bps):
 
     g.adverse_last_inventory = q
 
-    max_horizon = max(horizons) if horizons else 60
+    max_horizon = (
+        max(horizons) if horizons else CFG['adverse_markout_horizons'][-1]
+    )
     keep_seconds = max(
-        max_horizon+60.0,
-        float(CFG['adverse_live_window_seconds'])+60.0,
+        max_horizon+CFG['history_grace_seconds'],
+        float(CFG['adverse_live_window_seconds'])
+        +CFG['history_grace_seconds'],
     )
     events[:] = [
         event for event in events
@@ -1428,15 +1866,17 @@ def _update_adverse_selection(now, q, mid, trend_bps):
         buy_completed *= live_decay['buy']
     if sell_completed is not None:
         sell_completed *= live_decay['sell']
+    live_weight = CFG['adverse_live_markout_weight']
+    completed_weight = 1.0 - live_weight
     buy_markout = (
-        0.50*buy_live+0.50*buy_completed
+        live_weight*buy_live+completed_weight*buy_completed
         if buy_live is not None and buy_completed is not None
         else buy_live if buy_live is not None
         else buy_completed if buy_completed is not None
         else 0.0
     )
     sell_markout = (
-        0.50*sell_live+0.50*sell_completed
+        live_weight*sell_live+completed_weight*sell_completed
         if sell_live is not None and sell_completed is not None
         else sell_live if sell_live is not None
         else sell_completed if sell_completed is not None
@@ -1483,9 +1923,10 @@ def _update_adverse_selection(now, q, mid, trend_bps):
         sum(row[2] for row in g.adverse_ofi_history)
         / max(len(g.adverse_ofi_history), 1),
     )
+    ofi_clip = CFG['adverse_ofi_clip']
     ofi_norm = float(np.clip(
         sum(row[1] for row in g.adverse_ofi_history)/depth_average,
-        -3.0, 3.0,
+        -ofi_clip, ofi_clip,
     ))
     negative_flow = bool(
         imbalance <= -CFG['adverse_imbalance_threshold']
@@ -1550,6 +1991,48 @@ def _update_adverse_selection(now, q, mid, trend_bps):
         negative_flow=negative_flow,
         positive_flow=positive_flow,
     )
+    previous_state = getattr(g, 'adverse_state', None)
+    if previous_state is not None:
+        paused_now = (
+            (buy_pause and not previous_state.get('buy_pause'))
+            or (sell_pause and not previous_state.get('sell_pause'))
+        )
+        resumed = (
+            (previous_state.get('buy_pause') and not buy_pause)
+            or (previous_state.get('sell_pause') and not sell_pause)
+        )
+        widened = (
+            previous_state.get('buy_widen_ticks') != state['buy_widen_ticks']
+            or previous_state.get('sell_widen_ticks') != state['sell_widen_ticks']
+        )
+        flow_changed = (
+            previous_state.get('negative_flow') != negative_flow
+            or previous_state.get('positive_flow') != positive_flow
+        )
+        if paused_now or resumed or widened or flow_changed:
+            writer = log.warn if (paused_now or widened) else log.info
+            writer(
+                '%s ADVERSE_STATE_CHANGE 逆向选择状态变化 '
+                'buy_pause=%s->%s sell_pause=%s->%s '
+                'buy_widen=%d->%d sell_widen=%d->%d '
+                'buy_risk_bp=%.2f sell_risk_bp=%.2f imbalance=%.3f ofi=%.3f '
+                'negative_flow=%s positive_flow=%s',
+                now.strftime('%H:%M:%S'),
+                previous_state.get('buy_pause'),
+                buy_pause,
+                previous_state.get('sell_pause'),
+                sell_pause,
+                previous_state.get('buy_widen_ticks'),
+                state['buy_widen_ticks'],
+                previous_state.get('sell_widen_ticks'),
+                state['sell_widen_ticks'],
+                buy_risk,
+                sell_risk,
+                imbalance,
+                ofi_norm,
+                negative_flow,
+                positive_flow,
+            )
     g.adverse_state = state
     diagnostic_due = (
         g.last_adverse_diag_at is None
@@ -1558,7 +2041,7 @@ def _update_adverse_selection(now, q, mid, trend_bps):
     )
     if diagnostic_due and (events or negative_flow or positive_flow):
         log.info(
-            '%s ADVERSE_SELECTION buy_mark_bp=%.2f sell_mark_bp=%.2f '
+            '%s ADVERSE_SELECTION 逆向选择诊断 buy_mark_bp=%.2f sell_mark_bp=%.2f '
             'buy_spread_bp=%.2f sell_spread_bp=%.2f '
             'buy_risk_bp=%.2f sell_risk_bp=%.2f imbalance=%.3f '
             'ofi=%.3f buy_pause=%s sell_pause=%s buy_widen=%d sell_widen=%d',
@@ -1582,19 +2065,40 @@ def _update_adverse_selection(now, q, mid, trend_bps):
 
 def _handle_decision(context):
     now = _clock(context)
+    stamp = now.strftime('%H:%M:%S')
     _cleanup_orders(now)
     if (
         getattr(g, 'order_query_unknown', False)
         or not getattr(g, 'last_order_query_ok', False)
     ):
-        log.error(
-            '%s ETF_ORDER_QUERY_BLOCK; quoting suspended.',
-            now.strftime('%H:%M:%S'),
+        _decision_log(
+            'order_query',
+            'blocked',
+            '%s ETF_ORDER_QUERY_BLOCK 订单查询不可用；已暂停报价 '
+            'failures=%d unknown=%s',
+            stamp,
+            int(getattr(g, 'order_query_failures', 0)),
+            bool(getattr(g, 'order_query_unknown', False)),
+            level='error',
+            repeat_seconds=CFG['decision_log_interval_seconds'],
         )
         return
     if not _session(now):
+        _decision_log(
+            'session',
+            'closed',
+            '%s ETF_SESSION_CLOSED 非交易时段；停止报价并撤销挂单。',
+            stamp,
+        )
+        _reset_decision('exit', 'quote', 'window')
         _cancel_all(etf_only=True)
         return
+    _decision_log(
+        'session',
+        'open',
+        '%s ETF_SESSION_OPEN 交易时段内；决策循环运行中。',
+        stamp,
+    )
 
     session = 'morning' if now.time() < dt.time(11, 30) else 'afternoon'
     if session != g.quote_session:
@@ -1603,25 +2107,81 @@ def _handle_decision(context):
             and not g.global_stop
             and _etf_qty(context) == 0
         ):
+            previous_reason = g.exit_reason
             g.forced_exit = False
             g.exit_reason = None
+            if previous_reason is not None:
+                log.info(
+                    '%s ETF_SESSION_RESET 切换交易时段 session=%s；'
+                    '已清除退出原因 %s。',
+                    stamp,
+                    session,
+                    previous_reason,
+                )
+                _reset_decision('exit', 'exit_quote')
         g.quote_session = session
 
     stopped = _risk_stop(context)
     _maybe_resume_operational_exit(context, stopped, now)
     if stopped or g.forced_exit:
+        exit_reason = g.exit_reason or 'risk_stop'
+        _decision_log(
+            'exit',
+            exit_reason,
+            '%s ETF_LIQUIDATE_ENTER 进入只减仓模式 reason=%s q=%d '
+            'sellable=%d equity=%.2f open_orders=%d',
+            stamp,
+            exit_reason,
+            _etf_qty(context),
+            _sellable(context),
+            float(context.portfolio.total_value),
+            len(getattr(g, 'last_open_orders', [])),
+            level='warning',
+        )
         _liquidate(context)
         return
-    if not _fresh_quote(now):
+    _reset_decision('exit')
+
+    quote_state = _quote_unavailable_reason(now)
+    if quote_state is not None:
+        _decision_log(
+            'quote',
+            quote_state,
+            '%s ETF_QUOTE_UNAVAILABLE 行情不可用 state=%s age=%.3fs '
+            'max=%.3fs；撤销挂单并等待。',
+            stamp,
+            quote_state,
+            _quote_age_seconds(now),
+            CFG['quote_max_age_seconds'],
+            level='warning',
+            repeat_seconds=CFG['decision_log_interval_seconds'],
+        )
         _cancel_all(etf_only=True)
         return
+    _reset_decision('quote')
+
     if not _quote_window(now):
+        _decision_log(
+            'window',
+            'closed',
+            '%s ETF_QUOTE_WINDOW_CLOSED 不在报价窗口；撤销挂单。',
+            stamp,
+        )
         _cancel_all(etf_only=True)
         return
+    _reset_decision('window')
 
     _append_history(now)
     if g.fair is None:
+        _decision_log(
+            'model',
+            'warmup',
+            '%s MODEL_WARMUP 公允价值尚未就绪 history=%d；暂不报价。',
+            stamp,
+            len(g.history),
+        )
         return
+    _reset_decision('model')
     q = _etf_qty(context)
     equity = float(context.portfolio.total_value)
     price = (g.latest['bid'] + g.latest['ask']) / 2.0
@@ -1629,6 +2189,11 @@ def _handle_decision(context):
         return
     position = _position(context)
     if q == 0:
+        if g.position_stop_active:
+            log.info(
+                '%s ETF_POSITION_STOP_CLEARED 持仓止损解除 reason=flat',
+                stamp,
+            )
         g.position_stop_since = None
         g.position_stop_active = False
     elif position is not None and float(position.avg_cost) > 0:
@@ -1636,6 +2201,16 @@ def _handle_decision(context):
             price/float(position.avg_cost)-1.0
         )*10000.0
         if position_loss_bps <= -CFG['position_stop_bps']:
+            if not g.position_stop_active:
+                log.warn(
+                    '%s ETF_POSITION_STOP_ARMED 持仓浮亏超限，暂停买入 '
+                    'loss_bp=%.1f avg_cost=%.6f mid=%.6f hold=%.0fs',
+                    stamp,
+                    position_loss_bps,
+                    float(position.avg_cost),
+                    price,
+                    CFG['position_stop_seconds'],
+                )
             g.position_stop_active = True
             if g.position_stop_since is None:
                 g.position_stop_since = now
@@ -1646,7 +2221,8 @@ def _handle_decision(context):
                 g.forced_exit = True
                 g.exit_reason = g.exit_reason or 'position_stop'
                 log.warn(
-                    '%s ETF_POSITION_STOP loss_bp=%.1f elapsed=%.0fs',
+                    '%s ETF_POSITION_STOP 持仓止损触发 '
+                    'loss_bp=%.1f elapsed=%.0fs',
                     now.strftime('%H:%M:%S'),
                     position_loss_bps,
                     (now-g.position_stop_since).total_seconds(),
@@ -1654,6 +2230,13 @@ def _handle_decision(context):
                 _liquidate(context)
                 return
         else:
+            if g.position_stop_active:
+                log.info(
+                    '%s ETF_POSITION_STOP_CLEARED 持仓止损解除 '
+                    'loss_bp=%.1f；恢复买入。',
+                    stamp,
+                    position_loss_bps,
+                )
             g.position_stop_since = None
             g.position_stop_active = False
     skew_scale_qty = max(
@@ -1669,8 +2252,20 @@ def _handle_decision(context):
         g.day_stop = True
         g.forced_exit = True
         g.exit_reason = g.exit_reason or 'inventory_hard'
+        _decision_log(
+            'inventory',
+            'hard_breach',
+            '%s ETF_INVENTORY_HARD_BREACH 库存市值超硬上限 q=%d '
+            'inventory_value=%.2f max=%.2f；转为只减仓。',
+            stamp,
+            q,
+            inventory_value,
+            CFG['max_inventory_notional'],
+            level='error',
+        )
         _liquidate(context)
         return
+    _reset_decision('inventory')
 
     inventory_ratio = (q - target_q) / float(skew_scale_qty)
     reservation = g.fair * (
@@ -1681,7 +2276,7 @@ def _handle_decision(context):
         price
         * (
             CFG['fee']
-            + CFG['minimum_edge_bps'] * 0.5 * 1e-4
+            + CFG['minimum_edge_bps'] * CFG['half_spread_factor'] * 1e-4
         ),
     )
     buy_price = _round_price(
@@ -1722,20 +2317,32 @@ def _handle_decision(context):
     order_snapshot, order_snapshot_ok = _open_orders_snapshot()
     if not order_snapshot_ok:
         log.error(
-            '%s ETF_ORDER_SNAPSHOT_BLOCK; no new quote submitted.',
+            '%s ETF_ORDER_SNAPSHOT_BLOCK 订单快照不可用；暂不提交新报价。',
             now.strftime('%H:%M:%S'),
         )
         return
     lot = CFG['etf_lot']
+    buy_block = ''
+    if trend < -CFG['trend_pause_bps']:
+        buy_block = 'trend_down'
+    elif adverse['buy_pause']:
+        buy_block = 'adverse_selection'
+    elif g.position_stop_active:
+        buy_block = 'position_stop'
     buy_qty = 0
-    if (
-        trend >= -CFG['trend_pause_bps']
-        and not adverse['buy_pause']
-        and not g.position_stop_active
-    ):
+    if not buy_block:
         buy_qty = int(_max_order_qty(buy_price) * adverse['buy_size_mult'] / lot) * lot
+    sell_block = ''
+    if q <= target_q:
+        sell_block = 'no_inventory'
+    elif trend > CFG['trend_pause_bps']:
+        sell_block = 'trend_up'
+    elif adverse['sell_pause']:
+        sell_block = 'adverse_selection'
+    elif _sellable(context) <= 0:
+        sell_block = 'not_sellable'
     sell_qty = 0
-    if q > target_q and trend <= CFG['trend_pause_bps'] and not adverse['sell_pause']:
+    if not sell_block:
         sell_qty = int(min(q, _max_order_qty(sell_price) * adverse['sell_size_mult']) / lot) * lot
 
     diagnostic_due = (
@@ -1745,8 +2352,11 @@ def _handle_decision(context):
     )
     if diagnostic_due:
         log.info(
-            '%s ETF_DIAG q=%d inventory_value=%.2f max_inventory_notional=%.2f fair=%.6f bid=%.6f ask=%.6f '
-            'trend_bp=%.3f buy=%d@%.6f sell=%d@%.6f',
+            '%s ETF_DIAG 策略诊断 q=%d inventory_value=%.2f '
+            'max_inventory_notional=%.2f fair=%.6f bid=%.6f ask=%.6f '
+            'trend_bp=%.3f skew=%.3f reservation=%.6f half=%.6f '
+            'buy=%d@%.6f sell=%d@%.6f buy_block=%s sell_block=%s '
+            'equity=%.2f available_cash=%.2f',
             now.strftime('%H:%M:%S'),
             q,
             inventory_value,
@@ -1755,14 +2365,21 @@ def _handle_decision(context):
             g.latest['bid'],
             g.latest['ask'],
             trend,
+            inventory_ratio,
+            reservation,
+            half,
             buy_qty,
             buy_price,
             sell_qty,
             sell_price,
+            buy_block or '-',
+            sell_block or '-',
+            equity,
+            float(context.subportfolios[0].available_cash),
         )
         g.last_diagnostic_at = now
         if not g.model_ready_logged:
-            log.info('%s MODEL_READY mode=ETF_ONLY_NO_HEDGE',
+            log.info('%s MODEL_READY 模型就绪 mode=ETF_ONLY_NO_HEDGE',
                      now.strftime('%H:%M:%S'))
             g.model_ready_logged = True
 
@@ -1778,7 +2395,7 @@ def _handle_decision(context):
         buy_snapshot, buy_snapshot_ok = _open_orders_snapshot()
         if not buy_snapshot_ok:
             log.error(
-                '%s ETF_BUY_SNAPSHOT_BLOCK; no buy submitted.',
+                '%s ETF_BUY_SNAPSHOT_BLOCK 买单快照不可用；暂不提交买单。',
                 now.strftime('%H:%M:%S'),
             )
             return
@@ -1815,6 +2432,12 @@ def _handle_decision(context):
 
 
 def handle_tick(context, tick):
+    """处理单个 ETF Tick 并驱动策略决策。
+
+    Args:
+        context: JoinQuant 兼容的运行时上下文。
+        tick: 最新 Tick 行情对象。
+    """
     code = _tick_code(tick)
     if not code:
         return
@@ -1835,19 +2458,22 @@ def handle_tick(context, tick):
         g.runtime_feed_stalled = False
         g.watchdog_last_cancel_at = None
         if g.forced_exit:
-            log.warn('%s FEED_RECOVERED; resuming liquidation.', now.strftime('%H:%M:%S'))
+            log.warn(
+                '%s FEED_RECOVERED 行情已恢复；继续执行清仓。',
+                now.strftime('%H:%M:%S'),
+            )
             _liquidate(context)
         else:
             _cancel_all(etf_only=True)
             log.warn(
-                '%s FEED_RECOVERED; warm-up tick does not submit quotes.',
+                '%s FEED_RECOVERED 行情已恢复；预热 Tick 不提交报价。',
                 now.strftime('%H:%M:%S'),
             )
         return
     if code not in g.seen_codes:
         g.seen_codes.add(code)
         log.info(
-            '%s TICK_FEED %s bid=%.6f ask=%.6f',
+            '%s TICK_FEED 收到 Tick %s bid=%.6f ask=%.6f',
             now.strftime('%H:%M:%S'),
             code,
             g.latest.get('bid', 0.0),
@@ -1868,18 +2494,36 @@ def handle_tick(context, tick):
 
 
 def after_trading_end(context):
+    """撤销未完成委托并记录日终结果。
+
+    Args:
+        context: JoinQuant 兼容的运行时上下文。
+    """
     _cancel_all()
     q = _etf_qty(context)
     equity = float(context.portfolio.total_value)
     pnl = equity - g.day_start
+    position = _position(context)
     if q:
-        log.error('收盘仍有ETF库存 q=%d；按平台权益计损益。', q)
+        log.error(
+            'ETF_DAY_RESIDUAL 收盘仍有ETF库存 q=%d sellable=%d avg_cost=%.6f；'
+            '按平台权益计损益。',
+            q,
+            _sellable(context),
+            float(position.avg_cost) if position is not None else 0.0,
+        )
     log.info(
-        '日终 ETF_ONLY equity=%.2f pnl=%.2f q=%d exit_reason=%s',
+        '日终 ETF_ONLY equity=%.2f day_start=%.2f pnl=%.2f pnl_bp=%.1f q=%d '
+        'exit_reason=%s day_stop=%s global_stop=%s forced_exit=%s',
         equity,
+        g.day_start,
         pnl,
+        (pnl/g.day_start*10000.0) if g.day_start > 0 else 0.0,
         q,
         g.exit_reason,
+        g.day_stop,
+        g.global_stop,
+        g.forced_exit,
     )
     record(
         day_pnl=pnl,

@@ -1,0 +1,235 @@
+# 默认运行时配置。机器相关参数应写入 settings.local.yaml
+#（该文件已被 Git 忽略），并会在本文件之上合并。
+# 合并优先级（低到高）：本文件 → --config 指定文件 → settings.local.yaml → 命令行参数。
+
+runtime:
+  # 模拟撮合模式：queue=按盘口队列排队成交，touch=触价按比例成交，
+  # immediate=委托可成交即全量立即成交（仅本地模拟账户使用）
+  execution_mode: queue
+  # 模拟账户初始资金 / 实盘入口上报的账户权益（元）
+  starting_cash: 10000000.0
+  # 成交、委托、记录与 summary.json 的输出目录
+  output_dir: runtime_output
+  # 日志目录，strategy_log.txt 追加写入此处
+  log_dir: .logs
+  # 是否同步打印到控制台（落盘始终开启）
+  log_enabled: true
+  # 行情轮询的阻塞超时（秒）
+  poll_timeout_seconds: 0.2
+  # 行情停滞判定阈值（秒）：超时无 Tick 即判定停更并撤单
+  feed_stall_seconds: 5.0
+  # 行情停滞期间重试撤单的间隔（秒）
+  feed_stall_cancel_retry_seconds: 1.0
+  # 正常停止时间（HH:MM），到时结束运行
+  stop_at: "15:30"
+  # 交易日开始时间，引擎据此切换交易日并执行盘前回调
+  day_start: "09:00"
+  # 收盘时间，触发日终回调（撤单、日终记录）
+  day_close: "15:30"
+  # 硬停止时间：实盘循环超过该时间强制退出，防止跨日持仓过夜
+  hard_stop: "15:31"
+  # 连续交易时段（策略据此判断是否允许决策与报价）
+  session_morning_start: "09:15"
+  session_morning_end: "11:30"
+  session_afternoon_start: "13:00"
+  session_afternoon_end: "15:00"
+  # 策略模块路径（JoinQuant 兼容接口）
+  strategy_module: src/etfmm/strategy_nohedge.py
+  # PCF 文件，仅对冲版 qmt-paper / qmt-live 需要
+  pcf_path: data/159981_pcf.csv
+  # 期货合约元数据 CSV，仅对冲版需要
+  metadata_path: data/159981_contract_metadata.csv
+
+qmt:
+  # xtdata 行情服务地址与端口（MiniQMT 默认 58610）
+  ip: 127.0.0.1
+  port: 58610
+  # 实盘必填：xttrader 连接的 userdata_mini 目录
+  path: ""
+  # 实盘必填：策略专用股票资金账号（勿与其他策略共用）
+  stock_account: ""
+  # 期货账号，仅对冲版 qmt-live 使用
+  futures_account: ""
+
+broker:
+  # 单边手续费率（0.0001 = 万分之一），ETF 免印花税
+  fee_rate: 0.0001
+  # 期货保证金率，仅对冲版使用
+  margin_rate: 0.20
+  # 模拟撮合时单笔成交量占该 Tick 市场成交量的比例上限
+  fill_ratio: 0.05
+  # ETF 最小交易单位（份），委托数量按此向下取整
+  etf_lot: 100
+  # ETF 最小变动价位（元），用于报价取整与价差约束
+  etf_tick: 0.001
+  # 模拟成交滑点，单位为最小变动价位
+  slippage_ticks: 2.0
+  # 委托提交后该秒数内即使查询不到也视为活动委托，避免重复下单
+  order_visibility_seconds: 5.0
+  # 各期货品种最小变动价位，仅对冲版使用
+  futures_tick:
+    FG: 1.0
+    MA: 1.0
+    TA: 2.0
+  # 各期货品种合约乘数，仅对冲版使用
+  futures_multiplier:
+    FG: 20.0
+    MA: 10.0
+    TA: 5.0
+  # 视为“未完成”的委托状态码（QMT：48 未报、49 待报、50 已报、
+  # 51 已报待撤、55 部成待撤、255 未知）
+  open_order_statuses: [48, 49, 50, 51, 55, 255]
+
+feed:
+  # 回放缺少涨跌停价时，用最新价乘该倍数估算涨停价
+  limit_up_multiplier: 1.2
+  # 同上，估算跌停价
+  limit_down_multiplier: 0.8
+  # 回放取前结算价时，次日首个 Tick 早于该时间才采用其次日盘前值
+  #（QMT 该字段此时仍是上一交易日结算价）
+  settlement_preopen_cutoff: "09:25"
+  # 回放仅加载这些 ETF 标的的 Tick 文件
+  replay_symbols: ["159981"]
+  # 回放仅加载这些期货品种的 Tick 文件
+  replay_products: ["FG", "MA", "TA"]
+
+dashboard:
+  # 是否启用本地 PnL 网页监控
+  enabled: true
+  # 页面监听地址与端口（启动日志输出 DASHBOARD_READY）
+  host: 127.0.0.1
+  port: 8765
+  # 启动后是否自动打开浏览器
+  open_browser: false
+  # 页面数据刷新间隔（秒）
+  refresh_seconds: 1.0
+  # 权益曲线保留的最大数据点数
+  history_points: 600
+  # 页面展示的最近日志条数
+  recent_events: 30
+
+strategy:
+  # 做市标的与基准（JoinQuant 代码格式）
+  etf: 159981.XSHE
+  benchmark: 000300.XSHG
+  # 单笔委托金额上限（元，按限价×数量）：核心的 5,000 元风控
+  max_order_notional: 5000.0
+  # ETF 持仓市值硬上限（元）：超过即进入只减仓退出流程
+  max_inventory_notional: 100000.0
+  # 单笔报价数量上限（份），与金额上限取较小值
+  max_quote_shares: 30000
+  # 目标库存占权益比例：0 表示做市始终回归零库存
+  target_inventory_fraction: 0.0
+  # 库存偏斜的参考尺度（占权益比例）：库存偏离 5% 权益时偏斜达满额
+  inventory_skew_reference_fraction: 0.05
+  # 满额库存偏斜对保留价的调整幅度（基点）
+  inventory_skew_bps: 18.0
+  # 单边最小边际利润（基点），与手续费共同决定半价差
+  minimum_edge_bps: 1.0
+  # 半价差缩放系数（0~1）：0.5 表示只报最小价差的一半
+  half_spread_factor: 0.5
+  # 趋势判定回看窗口（秒）
+  trend_window_seconds: 30.0
+  # 趋势暂停阈值（基点）：涨跌超限后暂停对应方向报价
+  trend_pause_bps: 15.0
+  # 公允价 EMA 平滑系数（0~1，越大越灵敏）
+  fair_ema_alpha: 0.05
+  # 盘口历史保留时长（秒），供趋势与公允价计算
+  history_seconds: 120.0
+  # 历史预热宽限（秒）：行情积累不足时额外容忍的时长
+  history_grace_seconds: 60.0
+  # 当日亏损停止比例（占日初权益）：0.0025 即亏 0.25% 后只减仓
+  daily_loss_fraction: 0.0025
+  # 全局回撤停止比例（占峰值权益）：0.0125 即回撤 1.25% 后只减仓
+  drawdown_fraction: 0.0125
+  # 正常报价决策的最小间隔（秒）；0 表示每个 Tick 都完整决策
+  process_interval_seconds: 0.0
+  # 只减仓（退出）状态下的决策间隔（秒），加快清仓响应
+  exit_process_interval_seconds: 0.25
+  # record() 指标落盘间隔（秒）
+  record_interval_seconds: 5.0
+  # 策略诊断日志 ETF_DIAG 的输出间隔（秒）
+  diagnostic_interval_seconds: 30.0
+  # 错误/重复日志的公共节流间隔（秒）
+  log_throttle_seconds: 5.0
+  # 普通报价挂单最长存活时间（秒），超时撤单重报
+  quote_ttl_seconds: 60.0
+  # 退出阶段挂单最长存活时间（秒），超时撤单后重新提交清仓
+  exit_order_ttl_seconds: 1.5
+  # 退出阶段告警的重复间隔（秒）
+  exit_alert_interval_seconds: 5.0
+  # 退出阶段撤单尝试达到该次数后升级为错误告警
+  exit_cancel_alert_attempts: 3
+  # 报价重报的最短间隔（秒）
+  quote_reprice_seconds: 2.0
+  # 价格偏离达到该档位数（最小变动价位）才重报
+  quote_reprice_ticks: 1
+  # 撤单后的冷却时间（秒），等待委托状态确认
+  cancel_wait_seconds: 0.5
+  # 清仓委托让价档位：以买一价下移该数量最小变动价位挂卖
+  exit_limit_ticks: 1
+  # 行情有效期（秒）：超过视为陈旧，不报价并触发撤单
+  quote_max_age_seconds: 4.0
+  # 持仓浮亏止损阈值（基点，相对持仓均价）
+  position_stop_bps: 50.0
+  # 浮亏持续该秒数后触发清仓退出
+  position_stop_seconds: 30.0
+  # 订单查询连续失败达到该次数即判定状态未知，停止报价
+  order_query_failure_limit: 3
+  # 是否启用逆向选择保护（成交后 markout、盘口失衡、订单流）
+  adverse_selection_enabled: true
+  # markout 观察时点（成交后秒数）
+  adverse_markout_horizons: [1, 3, 9, 30, 60]
+  # 参与 markout 统计的最近成交笔数上限
+  adverse_markout_window: 50
+  # 实时 markout 统计的时间窗（秒）
+  adverse_live_window_seconds: 300.0
+  # markout 恶化到该基点先加宽报价
+  adverse_markout_warn_bps: 4.0
+  # markout 恶化到该基点直接暂停该方向报价
+  adverse_markout_pause_bps: 8.0
+  # 逆向选择时单边最大加宽档位（最小变动价位）
+  adverse_markout_max_widen_ticks: 3
+  # 逆向选择时的最小报价规模系数（1.0 为不缩小，0.25 为缩至 1/4）
+  adverse_size_floor: 0.25
+  # 盘口失衡与订单流（OFI）的统计窗口（秒）
+  adverse_flow_window_seconds: 30.0
+  # 买卖盘失衡阈值（0~1）：与 OFI 同时满足才判定单边冲击
+  adverse_imbalance_threshold: 0.5
+  # OFI 强度阈值（以平均盘口深度归一）
+  adverse_ofi_threshold: 2.0
+  # OFI 归一后的截断上限，避免极端值主导判断
+  adverse_ofi_clip: 3.0
+  # 订单流确认时触发暂停所需的最小 markout 基点
+  adverse_flow_confirm_bps: 4.0
+  # 实时 markout 与已完成 markout 的权重：0.5 表示各占一半
+  adverse_live_markout_weight: 0.5
+  # 成交时点与中间价快照的最大容差（秒）
+  markout_mid_tolerance_seconds: 2.0
+  # markout 目标时点取快照的最大容差（秒）
+  markout_snapshot_tolerance_seconds: 2.0
+  # 行情看门狗重试撤单的间隔（秒）
+  watchdog_cancel_retry_seconds: 2.0
+  # ---- 日内调度时点（HH:MM，本地时间）----
+  # 盘前：重置当日状态并重新订阅行情
+  before_market_time: "09:10"
+  # 午间退出窗口：进入只减仓
+  break_exit_time: "11:25"
+  # 尾盘退出窗口：进入只减仓
+  close_exit_time: "14:45"
+  # 尾盘撤单：撤销全部挂单
+  close_cancel_time: "14:55"
+  # 行情看门狗调度区间（上午）与网格步长（分钟）
+  watchdog_start_time: "09:16"
+  watchdog_morning_end: "11:30"
+  # 行情看门狗调度区间（下午）
+  watchdog_afternoon_start: "13:01"
+  watchdog_afternoon_end: "15:00"
+  watchdog_grid_minutes: 1
+  # 开盘静默期：此前即使无行情也不判定为停滞
+  open_silence_until: "09:31"
+  # 允许报价的时段（上午/下午），窗口外只撤单不新报
+  quote_open_time: "09:31"
+  quote_morning_end: "11:25"
+  quote_afternoon_start: "13:31"
+  quote_afternoon_end: "14:45"

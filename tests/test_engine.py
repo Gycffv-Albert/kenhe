@@ -1,0 +1,71 @@
+"""回放引擎集成测试。"""
+
+from __future__ import annotations
+
+from pathlib import Path
+from types import SimpleNamespace
+
+from etfmm.engine import RuntimeEngine
+from etfmm.settings import Settings
+
+
+class StubFeed:
+    """提供引擎初始化所需接口的空行情源。"""
+
+    def __init__(self) -> None:
+        """初始化空的最新行情映射。"""
+        self.latest = {}
+
+    def events(self):
+        """返回空回放序列。"""
+        return iter(())
+
+    def subscribe(self, codes) -> None:
+        """接受订阅请求但不产生数据。"""
+
+    def remember(self, tick) -> None:
+        """记录最新 Tick。"""
+
+    def instrument_info(self, code):
+        """返回最小合约信息。"""
+        return SimpleNamespace(start_date=None, end_date=None)
+
+    def previous_trading_date(self, current):
+        """返回当前日期作为前一交易日。"""
+        return current
+
+    def close(self) -> None:
+        """释放空行情源。"""
+
+
+def test_empty_replay_builds_runtime_snapshot(tmp_path: Path) -> None:
+    """验证配置、策略加载、回放汇总和监控快照可完整走通。"""
+    strategy = Path("src/etfmm/strategy_nohedge.py").resolve()
+    settings = Settings.load(
+        overrides={
+            "runtime": {
+                "output_dir": str(tmp_path),
+                "log_dir": str(tmp_path),
+                "strategy_module": str(strategy),
+                "log_enabled": False,
+            },
+            "dashboard": {"enabled": False},
+        }
+    )
+    engine = RuntimeEngine(
+        settings,
+        StubFeed(),
+        require_pcf=False,
+        require_metadata=False,
+    )
+    try:
+        summary = engine.run_replay()
+        snapshot = engine.dashboard_snapshot()
+    finally:
+        engine.close()
+
+    assert summary["strategy_version"] == "159981_NO_HEDGE_QMT_V12_UNCAPPED_EXIT"
+    assert summary["fill_count"] == 0
+    assert summary["ending_value"] == settings.runtime.starting_cash
+    assert snapshot["status"] == "stopped"
+    assert snapshot["mode"] == "paper"

@@ -1,0 +1,61 @@
+"""运行时配置加载测试。"""
+
+from __future__ import annotations
+
+import pytest
+from pydantic import ValidationError
+
+from etfmm.settings import RuntimeSettings, Settings
+
+
+def test_default_settings_load() -> None:
+    """验证默认 YAML 配置可以加载并解析项目路径。"""
+    settings = Settings.load()
+
+    assert settings.runtime.starting_cash > 0
+    assert settings.strategy.max_inventory_notional == 100_000.0
+    assert settings.dashboard.enabled
+    assert settings.dashboard.port == 8765
+    assert settings.runtime.strategy_module.is_file()
+
+
+def test_strategy_params_take_contract_rules_from_broker() -> None:
+    """验证策略参数复用交易适配器的费用和交易单位规则。"""
+    settings = Settings.load()
+    params = settings.strategy_params()
+
+    assert params["fee"] == settings.broker.fee_rate
+    assert params["etf_tick"] == settings.broker.etf_tick
+    assert params["etf_lot"] == settings.broker.etf_lot
+
+
+def test_cli_overrides_beat_yaml() -> None:
+    """验证程序化覆盖项的优先级高于 YAML 默认值。"""
+    settings = Settings.load(overrides={"strategy": {"max_order_notional": 1234.0}})
+
+    assert settings.strategy.max_order_notional == 1234.0
+
+
+def test_explicit_config_file_is_loaded(tmp_path) -> None:
+    """验证 --config 指定文件会覆盖默认 YAML。"""
+    config = tmp_path / "settings.yaml"
+    config.write_text(
+        "runtime:\n  starting_cash: 123456.0\n",
+        encoding="utf-8",
+    )
+
+    settings = Settings.load(config)
+
+    assert settings.runtime.starting_cash == 123456.0
+
+
+def test_missing_explicit_config_file_is_rejected(tmp_path) -> None:
+    """验证不存在的 --config 文件不会被静默忽略。"""
+    with pytest.raises(FileNotFoundError):
+        Settings.load(tmp_path / "missing.yaml")
+
+
+def test_invalid_values_are_rejected() -> None:
+    """验证非法资金和交易单位会被配置校验拒绝。"""
+    with pytest.raises(ValidationError):
+        RuntimeSettings(starting_cash=-1.0)

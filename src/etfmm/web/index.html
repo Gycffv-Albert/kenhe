@@ -1,0 +1,255 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light">
+  <title>etfmm PnL 监控台</title>
+  <link rel="stylesheet" href="/assets/dashboard.css">
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <span class="brand-code">etfmm</span>
+      <div>
+        <h1>PnL 监控台</h1>
+        <p>ETF 单腿做市运行状态</p>
+      </div>
+    </div>
+    <div class="topbar-status">
+      <span id="connection-pill" class="status-pill status-loading">
+        <span class="status-dot" aria-hidden="true"></span>
+        <span id="connection-text">连接中</span>
+      </span>
+      <div class="clock-block">
+        <time id="clock">--:--:--</time>
+        <span id="market-date">等待行情</span>
+      </div>
+    </div>
+  </header>
+
+  <main class="dashboard-shell">
+    <section class="kpi-grid" aria-label="PnL 概览">
+      <article class="panel kpi-primary">
+        <div class="panel-heading">
+          <span class="eyebrow">日内 PnL</span>
+          <span id="mode-badge" class="mini-badge">--</span>
+        </div>
+        <strong id="day-pnl" class="kpi-value">--</strong>
+        <div class="kpi-line">
+          <span id="day-pnl-pct" class="change neutral">--</span>
+          <span id="pnl-state" class="subtle">等待运行数据</span>
+        </div>
+      </article>
+
+      <article class="panel kpi-card">
+        <span class="eyebrow">累计 PnL</span>
+        <strong id="total-pnl" class="kpi-value compact">--</strong>
+        <span id="total-pnl-pct" class="change neutral">--</span>
+      </article>
+
+      <article class="panel kpi-card">
+        <span class="eyebrow">账户权益</span>
+        <strong id="equity" class="kpi-value compact">--</strong>
+        <span id="equity-note" class="subtle">等待账户数据</span>
+      </article>
+
+      <article class="panel kpi-card">
+        <span class="eyebrow">最大回撤</span>
+        <strong id="max-drawdown" class="kpi-value compact">--</strong>
+        <span id="runtime-note" class="subtle">策略尚未启动</span>
+      </article>
+    </section>
+
+    <section class="primary-grid">
+      <article class="panel chart-panel">
+        <div class="panel-header">
+          <div>
+            <span class="eyebrow">PnL 走势</span>
+            <h2 id="chart-title">日内收益曲线</h2>
+          </div>
+          <div class="segmented" role="group" aria-label="PnL 曲线口径">
+            <button id="series-day" class="segment is-active" type="button">日内</button>
+            <button id="series-total" class="segment" type="button">本次运行</button>
+          </div>
+        </div>
+        <div class="chart-wrap">
+          <canvas id="pnl-chart" aria-label="PnL 走势图"></canvas>
+          <div id="chart-empty" class="chart-empty" hidden>等待首个 PnL 记录</div>
+          <div id="chart-tooltip" class="chart-tooltip" hidden></div>
+        </div>
+        <div class="chart-footer">
+          <span><i class="legend-line positive"></i>当前口径 PnL</span>
+          <span id="series-window">最近 0 个采样点</span>
+          <span id="last-update">最后更新 --</span>
+        </div>
+      </article>
+
+      <aside class="side-stack">
+        <article class="panel market-panel">
+          <div class="panel-header compact-header">
+            <div>
+              <span class="eyebrow">盘口</span>
+              <h2 id="instrument-code">159981.XSHE</h2>
+            </div>
+            <span id="feed-state" class="micro-state neutral">等待</span>
+          </div>
+          <div class="quote-grid">
+            <div class="quote-cell">
+              <span>买一</span>
+              <strong id="bid-price">--</strong>
+            </div>
+            <div class="quote-cell">
+              <span>卖一</span>
+              <strong id="ask-price">--</strong>
+            </div>
+            <div class="quote-cell wide">
+              <span>中间价</span>
+              <strong id="mid-price">--</strong>
+            </div>
+            <div class="quote-cell">
+              <span>价差</span>
+              <strong id="spread">--</strong>
+            </div>
+            <div class="quote-cell">
+              <span>趋势</span>
+              <strong id="trend">--</strong>
+            </div>
+          </div>
+          <div class="fair-line">
+            <span>策略公允价</span>
+            <strong id="fair-price">--</strong>
+          </div>
+        </article>
+
+        <article class="panel position-panel">
+          <div class="panel-header compact-header">
+            <div>
+              <span class="eyebrow">当前持仓</span>
+              <h2><span id="position-amount">--</span> 份</h2>
+            </div>
+            <span id="position-side" class="micro-state positive">空仓</span>
+          </div>
+          <dl class="data-list">
+            <div>
+              <dt>持仓市值</dt>
+              <dd id="position-value">--</dd>
+            </div>
+            <div>
+              <dt>持仓均价</dt>
+              <dd id="avg-cost">--</dd>
+            </div>
+            <div>
+              <dt>浮动盈亏</dt>
+              <dd id="unrealized-pnl">--</dd>
+            </div>
+            <div>
+              <dt>可卖数量</dt>
+              <dd id="closeable-amount">--</dd>
+            </div>
+          </dl>
+          <div class="inventory-meter">
+            <div class="meter-label">
+              <span>库存额度</span>
+              <span id="inventory-utilization">0.0%</span>
+            </div>
+            <div class="meter-track" aria-hidden="true">
+              <span id="inventory-bar"></span>
+            </div>
+            <div class="meter-caption">
+              <span id="inventory-value">--</span>
+              <span id="inventory-limit">上限 --</span>
+            </div>
+          </div>
+        </article>
+      </aside>
+    </section>
+
+    <section class="detail-grid">
+      <article class="panel risk-panel">
+        <div class="panel-header compact-header">
+          <div>
+            <span class="eyebrow">风险状态</span>
+            <h2>执行保护</h2>
+          </div>
+          <span id="risk-summary" class="micro-state positive">正常</span>
+        </div>
+        <div class="risk-grid">
+          <div class="risk-item">
+            <span>退出流程</span>
+            <strong id="risk-exit">未触发</strong>
+          </div>
+          <div class="risk-item">
+            <span>行情看门狗</span>
+            <strong id="risk-feed">正常</strong>
+          </div>
+          <div class="risk-item">
+            <span>委托查询</span>
+            <strong id="risk-orders">正常</strong>
+          </div>
+          <div class="risk-item">
+            <span>买入冲击</span>
+            <strong id="risk-buy-markout">--</strong>
+          </div>
+          <div class="risk-item">
+            <span>卖出冲击</span>
+            <strong id="risk-sell-markout">--</strong>
+          </div>
+          <div class="risk-item">
+            <span>挂单状态</span>
+            <strong id="risk-quotes">--</strong>
+          </div>
+        </div>
+      </article>
+
+      <article class="panel orders-panel">
+        <div class="panel-header compact-header">
+          <div>
+            <span class="eyebrow">当前挂单</span>
+            <h2><span id="open-order-count">0</span> 笔</h2>
+          </div>
+          <span id="order-state" class="micro-state neutral">空闲</span>
+        </div>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>方向</th>
+                <th>数量</th>
+                <th>价格</th>
+                <th>未成交</th>
+                <th>时间</th>
+              </tr>
+            </thead>
+            <tbody id="orders-body">
+              <tr class="empty-row">
+                <td colspan="5">暂无活动委托</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </article>
+
+      <article class="panel events-panel">
+        <div class="panel-header compact-header">
+          <div>
+            <span class="eyebrow">运行事件</span>
+            <h2>最近日志</h2>
+          </div>
+          <span id="event-count" class="micro-state neutral">0 条</span>
+        </div>
+        <ol id="events-list" class="event-list">
+          <li class="event-empty">等待运行日志</li>
+        </ol>
+      </article>
+    </section>
+
+    <footer class="page-footer">
+      <span id="strategy-version">策略版本 --</span>
+      <span id="runtime-label">运行模式 --</span>
+    </footer>
+  </main>
+
+  <script src="/assets/dashboard.js" defer></script>
+</body>
+</html>

@@ -1,10 +1,9 @@
-"""Paper and QMT brokerage adapters."""
+"""模拟账户与 QMT 交易接口适配器。"""
 
 from __future__ import annotations
 
-import datetime as dt
+import contextlib
 import itertools
-import math
 import time
 from pathlib import Path
 from typing import Any
@@ -13,27 +12,21 @@ import numpy as np
 import pandas as pd
 
 from .models import (
-    FixedSlippage,
     JQOrder,
     LimitOrderStyle,
-    OrderCost,
     Position,
     RuntimeLogger,
     SubPortfolio,
     SubPortfolioConfig,
     TickSnapshot,
-    as_timestamp,
 )
+from .settings import BrokerSettings
 from .symbols import is_futures_code, jq_to_qmt, product_of, qmt_to_jq
 
 
-MULTIPLIERS = {"FG": 20.0, "MA": 10.0, "TA": 5.0}
-ETF_LOT = 100
-ETF_TICK = 0.001
-FUTURES_TICK = {"FG": 1.0, "MA": 1.0, "TA": 2.0}
-
-
 class BrokerBase:
+    """交易适配器公共接口。"""
+
     starting_cash: float
     total_value: float
     available_cash: float
@@ -43,38 +36,48 @@ class BrokerBase:
     order_events: list[dict[str, Any]]
 
     def set_subportfolios(self, configs: list[SubPortfolioConfig]) -> None:
+        """设置运行时子账户。"""
         raise NotImplementedError
 
     def order(self, *args: Any, **kwargs: Any) -> JQOrder | None:
+        """按运行时语义提交订单。"""
         raise NotImplementedError
 
     def order_target(self, *args: Any, **kwargs: Any) -> JQOrder | None:
+        """将持仓调整到目标数量。"""
         raise NotImplementedError
 
     def cancel_order(self, order: JQOrder) -> None:
+        """撤销指定订单。"""
         raise NotImplementedError
 
     def get_open_orders(self) -> list[JQOrder]:
+        """返回未完成订单。"""
         raise NotImplementedError
 
     def get_orders(self) -> dict[int, JQOrder]:
+        """返回全部已知订单。"""
         return {}
 
     def get_trades(self) -> list[dict[str, Any]]:
+        """返回成交记录。"""
         return []
 
     def on_tick(self, tick: TickSnapshot) -> None:
+        """处理最新 Tick 行情。"""
         return
 
     def refresh(self, now: pd.Timestamp | None = None) -> None:
+        """刷新账户与订单状态。"""
         return
 
     def close(self) -> None:
+        """释放交易适配器资源。"""
         return
 
 
 class PaperBroker(BrokerBase):
-    """Internal paper account with a conservative L1 queue model."""
+    """使用保守 L1 排队模型的内部模拟账户。"""
 
     def __init__(
         self,
@@ -82,16 +85,24 @@ class PaperBroker(BrokerBase):
         starting_cash: float,
         execution_mode: str = "queue",
         logger: RuntimeLogger | None = None,
-        fee_rate: float = 0.0001,
-        margin_rate: float = 0.20,
+        settings: BrokerSettings | None = None,
     ):
+        """初始化模拟交易账户。
+
+        Args:
+            starting_cash: 初始资金。
+            execution_mode: 模拟成交模式。
+            logger: 共享日志记录器。
+            settings: 手续费、手数和撮合配置。
+        """
         if execution_mode not in ("touch", "immediate", "queue"):
-            raise ValueError(execution_mode)
+            raise ValueError(f"不支持的模拟成交模式：{execution_mode}")
+        self.settings = settings or BrokerSettings()
         self.starting_cash = float(starting_cash)
         self.execution_mode = execution_mode
         self.logger = logger or RuntimeLogger()
-        self.fee_rate = float(fee_rate)
-        self.margin_rate = float(margin_rate)
+        self.fee_rate = self.settings.fee_rate
+        self.margin_rate = self.settings.margin_rate
         self.subportfolios: list[SubPortfolio] = []
         self.orders: dict[int, JQOrder] = {}
         self.fills: list[dict[str, Any]] = []
@@ -105,6 +116,7 @@ class PaperBroker(BrokerBase):
         self.available_cash = self.starting_cash
 
     def set_subportfolios(self, configs: list[SubPortfolioConfig]) -> None:
+        """按策略配置重建模拟子账户。"""
         self.subportfolios = [
             SubPortfolio(config.cash, config.type) for config in configs
         ]
@@ -119,11 +131,16 @@ class PaperBroker(BrokerBase):
     def _reserved_buy_cash(self) -> float:
         total = 0.0
         for order in self.orders.values():
-            if order.status == "open" and order.account_kind == "stock" and order.is_buy:
+            if (
+                order.status == "open"
+                and order.account_kind == "stock"
+                and order.is_buy
+            ):
                 total += order.remaining * order.limit_price * (1.0 + self.fee_rate)
         return total
 
     def refresh(self, now: pd.Timestamp | None = None) -> None:
+        """按最新价格重估账户净值和可用资金。"""
         if now is not None:
             self.now = pd.Timestamp(now)
         if not self.subportfolios:
@@ -151,12 +168,12 @@ class PaperBroker(BrokerBase):
         margin = 0.0
         for code, pos in futures.short_positions.items():
             mark = self._mark(code, pos.avg_cost)
-            mult = MULTIPLIERS.get(product_of(code), 1.0)
+            mult = self.settings.futures_multiplier.get(product_of(code), 1.0)
             unrealized += (pos.avg_cost - mark) * pos.total_amount * mult
             margin += mark * pos.total_amount * mult * self.margin_rate
         for code, pos in futures.long_positions.items():
             mark = self._mark(code, pos.avg_cost)
-            mult = MULTIPLIERS.get(product_of(code), 1.0)
+            mult = self.settings.futures_multiplier.get(product_of(code), 1.0)
             unrealized += (mark - pos.avg_cost) * pos.total_amount * mult
             margin += mark * pos.total_amount * mult * self.margin_rate
         futures.margin = margin
@@ -168,9 +185,9 @@ class PaperBroker(BrokerBase):
     def _volume_delta_for(self, tick: TickSnapshot) -> float:
         value = tick.source_pvolume
         if tick.code.endswith((".XSHE", ".XSHG")):
-            # QMT commonly exports ETF cumulative volume in lots.
+            # QMT 导出的 ETF 累计成交量通常以手为单位。
             if value <= 0:
-                value = tick.source_volume * ETF_LOT
+                value = tick.source_volume * self.settings.etf_lot
         elif value <= 0:
             value = tick.source_volume
         previous = self.current_volume.get(tick.code, value)
@@ -182,11 +199,20 @@ class PaperBroker(BrokerBase):
     def _fill_capacity(self, order: JQOrder, delta: float) -> float:
         if delta <= 0:
             return 0.0
-        ratio = 0.05
+        ratio = self.settings.fill_ratio
+        lot = self.settings.etf_lot
         if order.account_kind == "stock":
-            capacity = int(delta * ratio / ETF_LOT) * ETF_LOT
-            return float(capacity) if delta >= ETF_LOT else 0.0
+            capacity = int(delta * ratio / lot) * lot
+            return float(capacity) if delta >= lot else 0.0
         return float(max(1, int(delta * ratio)))
+
+    def _tick_size(self, order: JQOrder) -> float:
+        if order.account_kind == "stock":
+            return self.settings.etf_tick
+        return self.settings.futures_tick.get(product_of(order.security), 1.0)
+
+    def _slippage(self, order: JQOrder) -> float:
+        return self.settings.slippage_ticks * self._tick_size(order)
 
     def _fill_price(self, order: JQOrder, tick: TickSnapshot) -> float | None:
         limit = order.limit_price
@@ -194,22 +220,12 @@ class PaperBroker(BrokerBase):
             if tick.current > limit and tick.a1_p > limit:
                 return None
             if limit > tick.a1_p:
-                tick_size = (
-                    ETF_TICK
-                    if order.account_kind == "stock"
-                    else FUTURES_TICK.get(product_of(order.security), 1.0)
-                )
-                return min(limit, tick.a1_p + 2.0 * tick_size)
+                return min(limit, tick.a1_p + self._slippage(order))
             return min(limit, tick.a1_p) if tick.a1_p <= limit else limit
         if tick.current < limit and tick.b1_p < limit:
             return None
         if limit < tick.b1_p:
-            tick_size = (
-                ETF_TICK
-                if order.account_kind == "stock"
-                else FUTURES_TICK.get(product_of(order.security), 1.0)
-            )
-            return max(limit, tick.b1_p - 2.0 * tick_size)
+            return max(limit, tick.b1_p - self._slippage(order))
         return max(limit, tick.b1_p) if tick.b1_p >= limit else limit
 
     def _queue_quantity(
@@ -217,7 +233,11 @@ class PaperBroker(BrokerBase):
     ) -> float:
         if delta <= 0:
             return 0.0
-        traded = tick.current <= order.limit_price if order.is_buy else tick.current >= order.limit_price
+        traded = (
+            tick.current <= order.limit_price
+            if order.is_buy
+            else tick.current >= order.limit_price
+        )
         if not traded:
             return 0.0
         consumed = min(order.queue_ahead, delta)
@@ -227,7 +247,15 @@ class PaperBroker(BrokerBase):
 
     def _apply_fill(self, order: JQOrder, quantity: float, price: float) -> None:
         quantity = int(quantity)
-        if quantity <= 0 or not self.subportfolios:
+        if quantity <= 0:
+            return
+        if not self.subportfolios:
+            self.logger.error(
+                "PAPER_FILL_DROPPED 模拟成交被丢弃 security=%s amount=%d；"
+                "子账户尚未初始化。",
+                order.security,
+                quantity,
+            )
             return
         stock = self.subportfolios[0]
         if order.account_kind == "stock":
@@ -255,7 +283,7 @@ class PaperBroker(BrokerBase):
             if len(self.subportfolios) < 2:
                 return
             futures = self.subportfolios[1]
-            mult = MULTIPLIERS.get(product_of(order.security), 1.0)
+            mult = self.settings.futures_multiplier.get(product_of(order.security), 1.0)
             fee = quantity * price * mult * self.fee_rate
             futures.cash -= fee
             if order.side == "short":
@@ -296,15 +324,14 @@ class PaperBroker(BrokerBase):
                     side = "FUTURE_SELL"
         order.filled += quantity
         order.price = (
-            (order.price * (order.filled - quantity) + price * quantity)
-            / order.filled
-        )
+            order.price * (order.filled - quantity) + price * quantity
+        ) / order.filled
         if order.remaining <= 0:
             order.status = "filled"
             order.finish_time = self.now
         self.fills.append(
             {
-                "trade_id": len(self.fills)+1,
+                "trade_id": len(self.fills) + 1,
                 "time": str(self.now),
                 "security": order.security,
                 "side": side,
@@ -325,14 +352,30 @@ class PaperBroker(BrokerBase):
                 "status": order.status,
             }
         )
+        self.logger.info(
+            "PAPER_FILL 模拟成交 side=%s security=%s amount=%d price=%.6f "
+            "fee=%.2f order_id=%s filled=%d/%d status=%s",
+            side,
+            order.security,
+            quantity,
+            price,
+            fee,
+            order.order_id,
+            order.filled,
+            order.amount,
+            order.status,
+        )
 
     def get_trades(self) -> list[dict[str, Any]]:
+        """返回全部模拟成交。"""
         return list(self.fills)
 
     def get_orders(self) -> dict[int, JQOrder]:
+        """返回模拟订单映射。"""
         return dict(self.orders)
 
     def on_tick(self, tick: TickSnapshot) -> None:
+        """将 Tick 应用于模拟撮合和账户重估。"""
         self.latest[tick.code] = tick
         self.now = tick.dt
         self.refresh(tick.dt)
@@ -356,7 +399,8 @@ class PaperBroker(BrokerBase):
                 else min(float(order.remaining), self._fill_capacity(order, remaining))
             )
             if order.account_kind == "stock":
-                quantity = int(quantity / ETF_LOT) * ETF_LOT
+                lot = self.settings.etf_lot
+                quantity = int(quantity / lot) * lot
             if quantity <= 0:
                 continue
             self._apply_fill(order, quantity, price)
@@ -425,6 +469,17 @@ class PaperBroker(BrokerBase):
         style: LimitOrderStyle,
         pindex: int = 0,
     ) -> JQOrder | None:
+        """按带方向的数量提交模拟订单。
+
+        Args:
+            security: 证券代码。
+            amount: 正数表示买入，负数表示卖出。
+            style: 委托价格参数。
+            pindex: 子账户索引。
+
+        Returns:
+            已创建订单；参数无效时返回 ``None``。
+        """
         return self._make_order(
             security,
             amount,
@@ -442,6 +497,18 @@ class PaperBroker(BrokerBase):
         side: str = "long",
         pindex: int = 1,
     ) -> JQOrder | None:
+        """将模拟持仓调整到目标数量。
+
+        Args:
+            security: 证券代码。
+            target: 目标持仓数量。
+            style: 委托价格参数。
+            side: 持仓方向。
+            pindex: 子账户索引。
+
+        Returns:
+            已创建订单；无需交易时返回 ``None``。
+        """
         positions = (
             self.subportfolios[pindex].short_positions
             if side == "short"
@@ -462,6 +529,7 @@ class PaperBroker(BrokerBase):
         )
 
     def cancel_order(self, order: JQOrder) -> None:
+        """撤销模拟订单。"""
         current = self.orders.get(order.order_id)
         if current is None or current.status != "open":
             return
@@ -478,9 +546,11 @@ class PaperBroker(BrokerBase):
         )
 
     def get_open_orders(self) -> list[JQOrder]:
+        """返回全部未完成模拟订单。"""
         return [order for order in self.orders.values() if order.status == "open"]
 
     def record(self, now: pd.Timestamp, **kwargs: Any) -> None:
+        """记录一行模拟账户时序数据。"""
         row = {"time": str(now)}
         for key, value in kwargs.items():
             if isinstance(value, (str, int, float, bool, np.integer, np.floating)):
@@ -489,31 +559,31 @@ class PaperBroker(BrokerBase):
 
 
 class _TraderCallback:
+    """将 QMT 交易回调错误写入运行时日志。"""
+
     def __init__(self, logger: RuntimeLogger):
         self.logger = logger
 
     def on_disconnected(self) -> None:
-        self.logger.error("QMT trader disconnected")
+        self.logger.error("QMT_TRADER_DISCONNECTED QMT 交易连接已断开")
 
     def on_order_error(self, error: Any) -> None:
         self.logger.error(
-            "QMT order error id=%s msg=%s",
+            "QMT_ORDER_ERROR 委托错误 id=%s msg=%s",
             getattr(error, "error_id", ""),
             getattr(error, "error_msg", ""),
         )
 
     def on_cancel_error(self, error: Any) -> None:
         self.logger.error(
-            "QMT cancel error id=%s msg=%s",
+            "QMT_CANCEL_ERROR 撤单错误 id=%s msg=%s",
             getattr(error, "error_id", ""),
             getattr(error, "error_msg", ""),
         )
 
 
 class XtQuantBroker(BrokerBase):
-    """QMT xttrader adapter for a stock account and optional futures account."""
-
-    _OPEN_STATUSES = {48, 49, 50, 51, 55, 255}
+    """股票账户及可选期货账户的 QMT xttrader 适配器。"""
 
     def __init__(
         self,
@@ -523,19 +593,42 @@ class XtQuantBroker(BrokerBase):
         futures_account_id: str = "",
         starting_cash: float,
         logger: RuntimeLogger | None = None,
-        fee_rate: float = 0.0001,
+        settings: BrokerSettings | None = None,
     ):
+        """连接 QMT 交易服务并订阅账户。
+
+        Args:
+            qmt_path: MiniQMT 的 userdata_mini 目录。
+            stock_account_id: 股票账户号。
+            futures_account_id: 可选的期货账户号。
+            starting_cash: 账户报告权益。
+            logger: 共享日志记录器。
+            settings: 查询和订单保护配置。
+
+        Raises:
+            ValueError: 缺少 QMT 路径或股票账户号时抛出。
+            RuntimeError: QMT 连接或账户订阅失败时抛出。
+        """
         from xtquant import xtconstant, xttrader, xttype
 
+        self.settings = settings or BrokerSettings()
         self.xtconstant = xtconstant
         self.xttype = xttype
         self.logger = logger or RuntimeLogger()
         if not qmt_path:
-            raise ValueError("qmt_path is required for live trading")
+            raise ValueError("启用实盘交易时必须配置 QMT 路径")
         if not stock_account_id:
-            raise ValueError("stock_account_id is required for live trading")
+            raise ValueError("启用实盘交易时必须配置股票账户号")
         has_futures = bool(str(futures_account_id or "").strip())
         session = int(time.time() * 1000)
+        self.logger.info(
+            "QMT_TRADER_CONNECT 连接交易服务 qmt_path=%s session=%s "
+            "stock_account=%s futures_account=%s",
+            qmt_path,
+            session,
+            stock_account_id,
+            futures_account_id or "-",
+        )
         self.trader = xttrader.XtQuantTrader(
             str(Path(qmt_path)),
             session,
@@ -544,10 +637,20 @@ class XtQuantBroker(BrokerBase):
         self.trader.start()
         connected = self.trader.connect()
         if connected != 0:
-            raise RuntimeError(f"QMT trader connect failed: {connected}")
+            self.logger.error("QMT_TRADER_CONNECT_FAILED code=%s", connected)
+            raise RuntimeError(f"QMT 交易连接失败：{connected}")
+        self.logger.info("QMT_TRADER_CONNECTED code=%s", connected)
         self.stock_account = xttype.StockAccount(stock_account_id, "STOCK")
         if self.trader.subscribe(self.stock_account) != 0:
-            raise RuntimeError("QMT stock account subscribe failed")
+            self.logger.error(
+                "QMT_ACCOUNT_SUBSCRIBE_FAILED account=%s type=STOCK",
+                stock_account_id,
+            )
+            raise RuntimeError("QMT 股票账户订阅失败")
+        self.logger.info(
+            "QMT_ACCOUNT_SUBSCRIBED account=%s type=STOCK",
+            stock_account_id,
+        )
         self.futures_account = None
         if has_futures:
             self.futures_account = xttype.StockAccount(
@@ -555,9 +658,17 @@ class XtQuantBroker(BrokerBase):
                 "FUTURE",
             )
             if self.trader.subscribe(self.futures_account) != 0:
-                raise RuntimeError("QMT futures account subscribe failed")
+                self.logger.error(
+                    "QMT_ACCOUNT_SUBSCRIBE_FAILED account=%s type=FUTURE",
+                    futures_account_id,
+                )
+                raise RuntimeError("QMT 期货账户订阅失败")
+            self.logger.info(
+                "QMT_ACCOUNT_SUBSCRIBED account=%s type=FUTURE",
+                futures_account_id,
+            )
         self.starting_cash = float(starting_cash)
-        self.fee_rate = float(fee_rate)
+        self.fee_rate = self.settings.fee_rate
         self.orders: dict[int, JQOrder] = {}
         self.fills: list[dict[str, Any]] = []
         self.order_events: list[dict[str, Any]] = []
@@ -580,17 +691,17 @@ class XtQuantBroker(BrokerBase):
         self._close_failures: dict[tuple[str, str], int] = {}
         self._fee_by_code: dict[str, float] = {}
         self._fallback_trade_fills: list[dict[str, Any]] = []
+        self._positions_logged = False
 
     def _account(self, code: str) -> Any:
         if not is_futures_code(code):
             return self.stock_account
         if self.futures_account is None:
-            raise RuntimeError(
-                "futures order requested but no futures account is configured"
-            )
+            raise RuntimeError("请求提交期货委托，但未配置期货账户")
         return self.futures_account
 
     def set_subportfolios(self, configs: list[SubPortfolioConfig]) -> None:
+        """在创建策略子账户前刷新 QMT 账户状态。"""
         self.refresh(force=True)
 
     def refresh(
@@ -599,6 +710,12 @@ class XtQuantBroker(BrokerBase):
         *,
         force: bool = False,
     ) -> None:
+        """刷新 QMT 资产、持仓和账户净值。
+
+        Args:
+            now: 当前时间。
+            force: 是否忽略查询节流并立即刷新。
+        """
         stamp = time.monotonic()
         if not force and stamp - self._last_refresh < self._query_ttl_seconds:
             return
@@ -607,10 +724,13 @@ class XtQuantBroker(BrokerBase):
             stock_asset = self.trader.query_stock_asset(self.stock_account)
         except Exception as exc:
             stock_asset = None
-            if stamp-self._last_position_error_at >= 5.0:
+            if (
+                stamp - self._last_position_error_at
+                >= self.settings.error_log_throttle_seconds
+            ):
                 self.logger.error(
-                    "QMT_ASSET_QUERY_FAILED account=stock error=%s; "
-                    "keeping last known assets",
+                    "QMT_ASSET_QUERY_FAILED 股票账户资产查询失败 error=%s；"
+                    "继续使用上次资产快照",
                     exc,
                 )
                 self._last_position_error_at = stamp
@@ -622,10 +742,13 @@ class XtQuantBroker(BrokerBase):
             )
         except Exception as exc:
             futures_asset = None
-            if stamp-self._last_position_error_at >= 5.0:
+            if (
+                stamp - self._last_position_error_at
+                >= self.settings.error_log_throttle_seconds
+            ):
                 self.logger.error(
-                    "QMT_ASSET_QUERY_FAILED account=futures error=%s; "
-                    "keeping last known assets",
+                    "QMT_ASSET_QUERY_FAILED 期货账户资产查询失败 error=%s；"
+                    "继续使用上次资产快照",
                     exc,
                 )
                 self._last_position_error_at = stamp
@@ -656,12 +779,15 @@ class XtQuantBroker(BrokerBase):
             try:
                 raw_positions = self.trader.query_stock_positions(account)
                 if raw_positions is None:
-                    raise RuntimeError("query_stock_positions returned None")
+                    raise RuntimeError("QMT 持仓查询返回空对象")
             except Exception as exc:
-                if stamp-self._last_position_error_at >= 5.0:
+                if (
+                    stamp - self._last_position_error_at
+                    >= self.settings.error_log_throttle_seconds
+                ):
                     self.logger.error(
-                        "QMT_POSITION_QUERY_FAILED account=%s error=%s; "
-                        "keeping last known positions",
+                        "QMT_POSITION_QUERY_FAILED 账户持仓查询失败 "
+                        "account=%s error=%s；继续使用上次持仓快照",
                         getattr(account, "account_id", ""),
                         exc,
                     )
@@ -692,6 +818,17 @@ class XtQuantBroker(BrokerBase):
             self._last_positions_success = stamp
         self.total_value = stock.total_value + futures.total_value
         self.available_cash = stock.available_cash + futures.available_cash
+        if snapshots and not self._positions_logged:
+            self._positions_logged = True
+            self.logger.info(
+                "QMT_POSITION_SNAPSHOT 账户快照 account=%s longs=%d shorts=%d "
+                "total_value=%.2f available_cash=%.2f",
+                getattr(self.stock_account, "account_id", ""),
+                len(stock.long_positions),
+                len(stock.short_positions),
+                self.total_value,
+                self.available_cash,
+            )
 
     def _refresh_orders(self) -> None:
         accounts = [self.stock_account]
@@ -703,24 +840,27 @@ class XtQuantBroker(BrokerBase):
             try:
                 result = self.trader.query_stock_orders(account)
                 if result is None:
-                    raise RuntimeError("query_stock_orders returned None")
+                    raise RuntimeError("QMT 委托查询返回空对象")
                 raw_orders.extend(list(result))
             except Exception as exc:
                 all_ok = False
                 stamp = time.monotonic()
-                if stamp-self._last_order_error_at >= 5.0:
+                if (
+                    stamp - self._last_order_error_at
+                    >= self.settings.error_log_throttle_seconds
+                ):
                     self.logger.error(
-                        "QMT_ORDER_QUERY_FAILED account=%s error=%s; "
-                        "keeping last known open orders",
+                        "QMT_ORDER_QUERY_FAILED 账户委托查询失败 "
+                        "account=%s error=%s；继续使用上次未完成委托快照",
                         getattr(account, "account_id", ""),
                         exc,
                     )
                     self._last_order_error_at = stamp
         if not all_ok:
-            # Unknown is not empty. Keep both the previous active set and any
-            # locally submitted order until a full query succeeds.
+            # 查询失败不能视为没有委托。保留此前的活动订单集合和本地新提交的
+            # 订单，直到完整查询成功。
             self._active_order_ids.update(self._local_open_since)
-            raise RuntimeError("QMT order query incomplete")
+            raise RuntimeError("QMT 委托查询不完整")
 
         active_ids: set[int] = set()
         seen_ids: set[int] = set()
@@ -749,9 +889,7 @@ class XtQuantBroker(BrokerBase):
                         *close_short_types,
                     ),
                     limit_price=float(getattr(raw, "price", 0.0) or 0.0),
-                    style=LimitOrderStyle(
-                        float(getattr(raw, "price", 0.0) or 0.0)
-                    ),
+                    style=LimitOrderStyle(float(getattr(raw, "price", 0.0) or 0.0)),
                     pindex=1 if is_futures_code(code) else 0,
                     side=(
                         "short"
@@ -763,54 +901,75 @@ class XtQuantBroker(BrokerBase):
                         else "long"
                     ),
                     entrust_time=pd.Timestamp.now(),
-                    account_kind=(
-                        "futures" if is_futures_code(code) else "stock"
-                    ),
+                    account_kind=("futures" if is_futures_code(code) else "stock"),
                 )
                 self.orders[order_id] = tracked
-                tracked._is_futures_close = (
-                    is_futures_code(code)
-                    and action
-                    in {
-                        self.xtconstant.FUTURE_CLOSE_SHORT_TODAY_FIRST,
-                        self.xtconstant.FUTURE_CLOSE_SHORT_HISTORY,
-                        self.xtconstant.FUTURE_CLOSE_LONG_TODAY_FIRST,
-                        self.xtconstant.FUTURE_CLOSE_LONG_HISTORY,
-                    }
+                tracked._is_futures_close = is_futures_code(code) and action in {
+                    self.xtconstant.FUTURE_CLOSE_SHORT_TODAY_FIRST,
+                    self.xtconstant.FUTURE_CLOSE_SHORT_HISTORY,
+                    self.xtconstant.FUTURE_CLOSE_LONG_TODAY_FIRST,
+                    self.xtconstant.FUTURE_CLOSE_LONG_HISTORY,
+                }
+                self.logger.info(
+                    "QMT_ORDER_DISCOVERED 发现账户已有委托 order_id=%s "
+                    "security=%s is_buy=%s amount=%d price=%.6f",
+                    order_id,
+                    tracked.security,
+                    tracked.is_buy,
+                    tracked.amount,
+                    tracked.limit_price,
                 )
             previous_status = tracked.status
             previous_filled = int(tracked.filled)
             reported_filled = int(getattr(raw, "traded_volume", 0) or 0)
-            reported_price = float(
-                getattr(raw, "traded_price", 0.0) or 0.0
-            )
+            reported_price = float(getattr(raw, "traded_price", 0.0) or 0.0)
             tracked.price = reported_price
             if reported_filled > previous_filled:
-                fill_quantity = reported_filled-previous_filled
+                fill_quantity = reported_filled - previous_filled
+                fill_price = (
+                    reported_price if reported_price > 0 else tracked.limit_price
+                )
                 self._fallback_trade_fills.append(
                     {
-                        "trade_id": (
-                            f"order:{order_id}:filled:{reported_filled}"
-                        ),
+                        "trade_id": (f"order:{order_id}:filled:{reported_filled}"),
                         "time": str(pd.Timestamp.now()),
                         "security": tracked.security,
                         "side": "BID" if tracked.is_buy else "ASK",
                         "amount": fill_quantity,
-                        "price": (
-                            reported_price
-                            if reported_price > 0
-                            else tracked.limit_price
-                        ),
+                        "price": fill_price,
                         "order_id": order_id,
                     }
                 )
+                self.logger.info(
+                    "QMT_FILL_FALLBACK 按委托回报确认成交 order_id=%s "
+                    "security=%s side=%s amount=%d price=%.6f filled=%d/%d",
+                    order_id,
+                    tracked.security,
+                    "BUY" if tracked.is_buy else "SELL",
+                    fill_quantity,
+                    fill_price,
+                    reported_filled,
+                    tracked.amount,
+                )
             tracked.filled = reported_filled
             status = int(getattr(raw, "order_status", 255) or 255)
-            tracked.status = "open" if status in self._OPEN_STATUSES else "closed"
+            tracked.status = (
+                "open" if status in self.settings.open_order_statuses else "closed"
+            )
             if tracked.status == "open":
                 active_ids.add(order_id)
             else:
                 self._local_open_since.pop(order_id, None)
+                if previous_status == "open":
+                    self.logger.info(
+                        "QMT_ORDER_CLOSED 委托结束 order_id=%s security=%s "
+                        "filled=%d/%d status=%s",
+                        order_id,
+                        tracked.security,
+                        tracked.filled,
+                        tracked.amount,
+                        status,
+                    )
                 if (
                     previous_status == "open"
                     and tracked.remaining > 0
@@ -818,32 +977,32 @@ class XtQuantBroker(BrokerBase):
                     and not getattr(tracked, "_close_failure_counted", False)
                 ):
                     key = (tracked.security, tracked.side)
-                    self._close_failures[key] = (
-                        self._close_failures.get(key, 0) + 1
-                    )
+                    self._close_failures[key] = self._close_failures.get(key, 0) + 1
                     tracked._close_failure_counted = True
 
-        # A submission can precede its first visibility in the query result.
-        # Keep it locally open for a short grace period to prevent duplicates.
+        # 新委托可能晚于提交动作才出现在查询结果中。短时间内继续将其视为
+        # 未完成，避免因为查询延迟而重复下单。
         stamp = time.monotonic()
         for order_id, submitted_at in list(self._local_open_since.items()):
             tracked = self.orders.get(order_id)
             if tracked is None or tracked.status != "open":
                 self._local_open_since.pop(order_id, None)
                 continue
-            if order_id not in seen_ids and stamp-submitted_at < 5.0:
+            if (
+                order_id not in seen_ids
+                and stamp - submitted_at < self.settings.order_visibility_seconds
+            ):
                 active_ids.add(order_id)
         self._active_order_ids = active_ids
 
     def on_tick(self, tick: TickSnapshot) -> None:
+        """缓存 QMT 最新 Tick 行情。"""
         self.latest[tick.code] = tick
 
     def _order_type(self, security: str, side: str, delta: int) -> int:
         if not is_futures_code(security):
             return (
-                self.xtconstant.STOCK_BUY
-                if delta > 0
-                else self.xtconstant.STOCK_SELL
+                self.xtconstant.STOCK_BUY if delta > 0 else self.xtconstant.STOCK_SELL
             )
         if side == "short":
             if delta >= 0:
@@ -851,8 +1010,8 @@ class XtQuantBroker(BrokerBase):
             failures = self._close_failures.get((security, side), 0)
             if failures % 2:
                 self.logger.warn(
-                    "QMT_CLOSE_FALLBACK security=%s side=short "
-                    "type=HISTORY failures=%d",
+                    "QMT_CLOSE_FALLBACK 空头平仓回退历史仓类型 "
+                    "security=%s side=short type=HISTORY failures=%d",
                     security,
                     failures,
                 )
@@ -863,8 +1022,8 @@ class XtQuantBroker(BrokerBase):
         failures = self._close_failures.get((security, side), 0)
         if failures % 2:
             self.logger.warn(
-                "QMT_CLOSE_FALLBACK security=%s side=long "
-                "type=HISTORY failures=%d",
+                "QMT_CLOSE_FALLBACK 多头平仓回退历史仓类型 "
+                "security=%s side=long type=HISTORY failures=%d",
                 security,
                 failures,
             )
@@ -891,9 +1050,9 @@ class XtQuantBroker(BrokerBase):
         delta_abs = abs(target - current)
         if delta_abs <= 0:
             return None
-        # _make_order receives the target through order_target; order() passes
-        # signed quantity and is handled by the compatibility layer separately.
-        raise RuntimeError("internal: use _submit_delta")
+        # order_target 通过 _make_order 传入目标持仓；order() 则传入带方向的
+        # 数量，并由兼容层单独处理。
+        raise RuntimeError("内部调用错误：请使用 _submit_delta")
 
     def _submit_delta(
         self,
@@ -909,10 +1068,12 @@ class XtQuantBroker(BrokerBase):
         self.refresh()
         if (
             self._last_positions_success <= 0
-            or time.monotonic()-self._last_positions_success > 5.0
+            or time.monotonic() - self._last_positions_success
+            > self.settings.position_refresh_seconds
         ):
             self.logger.error(
-                "QMT_ORDER_BLOCKED_STALE_POSITIONS security=%s delta=%d",
+                "QMT_ORDER_BLOCKED_STALE_POSITIONS 持仓快照已过期，禁止下单 "
+                "security=%s delta=%d",
                 security,
                 delta,
             )
@@ -920,8 +1081,7 @@ class XtQuantBroker(BrokerBase):
         qmt_code = jq_to_qmt(security)
         account = self._account(security)
         is_close = is_futures_code(security) and (
-            (side == "short" and delta < 0)
-            or (side == "long" and delta < 0)
+            (side == "short" and delta < 0) or (side == "long" and delta < 0)
         )
         order_type = self._order_type(security, side, delta)
         order_id = None
@@ -955,7 +1115,7 @@ class XtQuantBroker(BrokerBase):
                 else f" order_id={order_id}"
             )
             self.logger.error(
-                "QMT_ORDER_REJECTED security=%s delta=%d type=%s%s",
+                "QMT_ORDER_REJECTED 委托被拒绝 security=%s delta=%d type=%s%s",
                 security,
                 delta,
                 order_type,
@@ -992,9 +1152,9 @@ class XtQuantBroker(BrokerBase):
             }
         )
         self.logger.warn(
-            "QMT_LIVE_ORDER %s %s qty=%d limit=%.6f type=%s id=%s",
+            "QMT_LIVE_ORDER 提交实盘委托 %s %s qty=%d limit=%.6f type=%s id=%s",
             security,
-            "BUY" if delta > 0 else "SELL",
+            "买入" if delta > 0 else "卖出",
             abs(int(delta)),
             limit,
             order_type,
@@ -1009,6 +1169,17 @@ class XtQuantBroker(BrokerBase):
         style: LimitOrderStyle,
         pindex: int = 0,
     ) -> JQOrder | None:
+        """按带方向的数量提交 QMT 委托。
+
+        Args:
+            security: 证券代码。
+            amount: 正数表示买入，负数表示卖出。
+            style: 委托价格参数。
+            pindex: 子账户索引。
+
+        Returns:
+            已提交订单；提交失败时返回 ``None``。
+        """
         return self._submit_delta(
             security,
             int(amount),
@@ -1025,6 +1196,18 @@ class XtQuantBroker(BrokerBase):
         side: str = "long",
         pindex: int = 1,
     ) -> JQOrder | None:
+        """将 QMT 持仓调整到目标数量。
+
+        Args:
+            security: 证券代码。
+            target: 目标持仓数量。
+            style: 委托价格参数。
+            side: 持仓方向。
+            pindex: 子账户索引。
+
+        Returns:
+            已提交订单；无需交易时返回 ``None``。
+        """
         self.refresh()
         positions = (
             self.subportfolios[pindex].short_positions
@@ -1042,14 +1225,19 @@ class XtQuantBroker(BrokerBase):
         )
 
     def cancel_order(self, order: JQOrder) -> None:
+        """向 QMT 提交撤单请求。"""
         result = self.trader.cancel_order_stock(
             self._account(order.security),
             int(order.order_id),
         )
         if result is not None and int(result) < 0:
-            raise RuntimeError(
-                f"QMT cancel rejected for {order.security}: {result}"
+            self.logger.error(
+                "QMT_CANCEL_REJECTED 撤单被拒绝 order_id=%s security=%s code=%s",
+                order.order_id,
+                order.security,
+                result,
             )
+            raise RuntimeError(f"QMT 拒绝撤销 {order.security} 的委托：{result}")
         self.order_events.append(
             {
                 "time": str(pd.Timestamp.now()),
@@ -1058,8 +1246,15 @@ class XtQuantBroker(BrokerBase):
                 "security": order.security,
             }
         )
+        self.logger.info(
+            "QMT_CANCEL_SENT 撤单已发送 order_id=%s security=%s remaining=%d",
+            order.order_id,
+            order.security,
+            order.remaining,
+        )
 
     def get_open_orders(self) -> list[JQOrder]:
+        """查询并返回 QMT 未完成订单。"""
         self._refresh_orders()
         return [
             order
@@ -1068,6 +1263,7 @@ class XtQuantBroker(BrokerBase):
         ]
 
     def get_trades(self) -> list[dict[str, Any]]:
+        """查询并返回 QMT 成交记录。"""
         accounts = [self.stock_account]
         if self.futures_account is not None:
             accounts.append(self.futures_account)
@@ -1077,17 +1273,20 @@ class XtQuantBroker(BrokerBase):
             try:
                 query = getattr(self.trader, "query_stock_trades", None)
                 if query is None:
-                    raise RuntimeError("query_stock_trades unavailable")
+                    raise RuntimeError("QMT 不支持成交查询")
                 result = query(account)
                 if result is None:
-                    raise RuntimeError("query_stock_trades returned None")
+                    raise RuntimeError("QMT 成交查询返回空对象")
             except Exception as exc:
                 complete = False
                 stamp = time.monotonic()
-                if stamp-self._last_trade_error_at >= 5.0:
+                if (
+                    stamp - self._last_trade_error_at
+                    >= self.settings.error_log_throttle_seconds
+                ):
                     self.logger.error(
-                        "QMT_TRADE_QUERY_FAILED account=%s error=%s; "
-                        "using order-fill deltas",
+                        "QMT_TRADE_QUERY_FAILED 账户成交查询失败 "
+                        "account=%s error=%s；改用订单成交增量",
                         getattr(account, "account_id", ""),
                         exc,
                     )
@@ -1123,12 +1322,8 @@ class XtQuantBroker(BrokerBase):
                         "time": getattr(raw, "traded_time", ""),
                         "security": code,
                         "side": "BID" if is_buy else "ASK",
-                        "amount": int(
-                            getattr(raw, "traded_volume", 0) or 0
-                        ),
-                        "price": float(
-                            getattr(raw, "traded_price", 0.0) or 0.0
-                        ),
+                        "amount": int(getattr(raw, "traded_volume", 0) or 0),
+                        "price": float(getattr(raw, "traded_price", 0.0) or 0.0),
                         "order_id": order_id,
                     }
                 )
@@ -1137,10 +1332,12 @@ class XtQuantBroker(BrokerBase):
         return list(self._fallback_trade_fills)
 
     def get_orders(self) -> dict[int, JQOrder]:
+        """刷新后返回 QMT 订单映射。"""
         self._refresh_orders()
         return dict(self.orders)
 
     def record(self, now: pd.Timestamp, **kwargs: Any) -> None:
+        """记录一行实盘账户时序数据。"""
         row = {"time": str(now)}
         for key, value in kwargs.items():
             if isinstance(value, (str, int, float, bool, np.integer, np.floating)):
@@ -1148,7 +1345,6 @@ class XtQuantBroker(BrokerBase):
         self.records.append(row)
 
     def close(self) -> None:
-        try:
+        """停止 QMT 交易线程。"""
+        with contextlib.suppress(Exception):
             self.trader.stop()
-        except Exception:
-            pass
