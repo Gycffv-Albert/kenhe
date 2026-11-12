@@ -89,3 +89,18 @@ def test_invalid_values_are_rejected() -> None:
     """验证非法资金和交易单位会被配置校验拒绝。"""
     with pytest.raises(ValidationError):
         RuntimeSettings(starting_cash=-1.0)
+
+
+def test_open_order_statuses_match_xtconstant_enum() -> None:
+    """未完成委托状态必须与 xtconstant 官方枚举一致。
+
+    55 是“部成”（余量仍在场上可继续成交），57 才是“废单”，
+    53 是“部撤”（终态）。混淆会导致已撤委托永久占用额度并阻塞该方向报价。
+    """
+    statuses = Settings.load().broker.open_order_statuses
+
+    # 仍在场上的状态：48 未报、49 待报、50 已报、51 已报待撤、
+    # 52 部成待撤、55 部成、255 未知。
+    assert statuses == {48, 49, 50, 51, 52, 55, 255}
+    # 终态不得出现在未完成集合中。
+    assert not statuses & {53, 54, 56, 57}

@@ -1002,6 +1002,26 @@ def _liquidate(context):
                 elapsed,
             )
             g.exit_submitted = False
+        if g.forced_exit and g.exit_reason not in (
+            'position_stop',
+            'session_break',
+        ):
+            # 清仓已经完成但退出状态按设计不可自动解除（carry/daily_loss/
+            # drawdown/inventory_hard/close）。这里必须显式说明，否则整个
+            # 交易时段既无买单也无卖单，看起来像卡死。
+            _decision_log(
+                'exit_idle',
+                g.exit_reason,
+                '%s ETF_EXIT_IDLE 退出已完成且不可自动解除 '
+                'reason=%s day_stop=%s global_stop=%s；'
+                '本时段不再报价，等待下一次日初重置。',
+                now.strftime('%H:%M:%S'),
+                g.exit_reason,
+                bool(g.day_stop),
+                bool(g.global_stop),
+                level='warning',
+                repeat_seconds=CFG['decision_log_interval_seconds'],
+            )
         g.exit_started_at = None
         g.exit_blocked_since = None
         g.exit_cancel_attempts = 0

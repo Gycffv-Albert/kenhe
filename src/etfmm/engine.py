@@ -9,6 +9,7 @@ import json
 import sys
 import threading
 import time
+import traceback
 from collections.abc import Callable
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
@@ -1141,17 +1142,49 @@ class RuntimeEngine:
         started = pd.Timestamp.now()
         self._last_tick_monotonic = time.monotonic()
         stop_reason = "unknown"
+        tick_errors = 0
         while True:
             now = pd.Timestamp.now()
-            self._day_start(now.date())
-            self._set_now(now)
-            self._run_due_callbacks(now)
-            tick = self.feed.poll(timeout=self.settings.runtime.poll_timeout_seconds)
-            if tick is not None:
-                self._process_tick(tick)
+            # 单个 Tick 处理异常不能终止整个实盘循环：策略或券商适配层
+            # 的任何一次未捕获异常都会让进程在收盘前静默退出，之后既无
+            # 买单也无卖单。这里隔离异常、记录 traceback 并继续运行。
+            try:
+                self._day_start(now.date())
+                self._set_now(now)
+                self._run_due_callbacks(now)
+                tick = self.feed.poll(
+                    timeout=self.settings.runtime.poll_timeout_seconds
+                )
+                if tick is not None:
+                    self._process_tick(tick)
+            except Exception as exc:
+                tick_errors += 1
+                self.error_message = repr(exc)
+                if tick_errors == 1 or tick_errors % 20 == 0:
+                    self.logger.error(
+                        "RUNTIME_TICK_FAILED Tick 处理异常已隔离 "
+                        "count=%d now=%s error=%r\n%s",
+                        tick_errors,
+                        now,
+                        exc,
+                        traceback.format_exc(),
+                    )
             now = pd.Timestamp.now()
-            self._check_feed_watchdog(now)
-            self._publish_dashboard()
+            try:
+                self._check_feed_watchdog(now)
+            except Exception as exc:
+                self.logger.error(
+                    "RUNTIME_WATCHDOG_FAILED 行情看门狗异常 error=%r\n%s",
+                    exc,
+                    traceback.format_exc(),
+                )
+            try:
+                self._publish_dashboard()
+            except Exception as exc:
+                self.logger.error(
+                    "RUNTIME_DASHBOARD_FAILED 监控快照发布异常 error=%r",
+                    exc,
+                )
             if stop_at is not None and now.time() >= stop_at:
                 stop_reason = "stop_at"
                 break

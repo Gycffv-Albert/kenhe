@@ -127,10 +127,12 @@ class BrokerSettings(_Section):
     futures_multiplier: dict[str, float] = Field(
         default_factory=lambda: {"FG": 20.0, "MA": 10.0, "TA": 5.0}
     )
-    # xtconstant：51=部成、53=待撤 仍可继续成交，视为未完成；
-    # 52=部撤、54=已撤、55=废单为终态，不得视为未完成。
+    # xtconstant 官方枚举：48 未报、49 待报、50 已报、51 已报待撤、
+    # 52 部成待撤、55 部成、255 未知仍可继续成交，视为未完成；
+    # 53 部撤、54 已撤、56 已成、57 废单为终态。
+    # 55 是“部成”，57 才是“废单”，两者极易混淆。
     open_order_statuses: set[int] = Field(
-        default_factory=lambda: {48, 49, 50, 51, 53, 255}
+        default_factory=lambda: {48, 49, 50, 51, 52, 55, 255}
     )
     order_visibility_seconds: float = Field(default=5.0, gt=0)
     position_refresh_seconds: float = Field(default=5.0, gt=0)
