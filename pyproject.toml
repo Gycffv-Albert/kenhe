@@ -1,6 +1,6 @@
 [project]
 name = "etfmm"
-version = "2.3.0"
+version = "0.3.0"
 description = "面向 MiniQMT 的 JoinQuant 兼容 ETF 做市运行时"
 readme = "README.md"
 requires-python = ">=3.13"
