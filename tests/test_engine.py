@@ -2,11 +2,15 @@
 
 from __future__ import annotations
 
+import datetime as dt
+from collections.abc import Iterable, Iterator
 from pathlib import Path
 from types import SimpleNamespace
+from typing import cast
 
 from etfmm.engine import RuntimeEngine
-from etfmm.models import LimitOrderStyle
+from etfmm.feeds import ReplayFeed
+from etfmm.models import JQOrder, LimitOrderStyle, TickSnapshot
 from etfmm.settings import Settings
 
 
@@ -15,23 +19,23 @@ class StubFeed:
 
     def __init__(self) -> None:
         """初始化空的最新行情映射。"""
-        self.latest = {}
+        self.latest: dict[str, TickSnapshot] = {}
 
-    def events(self):
+    def events(self) -> Iterator[TickSnapshot]:
         """返回空回放序列。"""
         return iter(())
 
-    def subscribe(self, codes) -> None:
+    def subscribe(self, codes: Iterable[str]) -> None:
         """接受订阅请求但不产生数据。"""
 
-    def remember(self, tick) -> None:
+    def remember(self, tick: TickSnapshot) -> None:
         """记录最新 Tick。"""
 
-    def instrument_info(self, code):
+    def instrument_info(self, code: str) -> SimpleNamespace:
         """返回最小合约信息。"""
         return SimpleNamespace(start_date=None, end_date=None)
 
-    def previous_trading_date(self, current):
+    def previous_trading_date(self, current: dt.date) -> dt.date:
         """返回当前日期作为前一交易日。"""
         return current
 
@@ -55,7 +59,7 @@ def test_empty_replay_builds_runtime_snapshot(tmp_path: Path) -> None:
     )
     engine = RuntimeEngine(
         settings,
-        StubFeed(),
+        cast(ReplayFeed, StubFeed()),
         require_pcf=False,
         require_metadata=False,
     )
@@ -75,13 +79,18 @@ def test_empty_replay_builds_runtime_snapshot(tmp_path: Path) -> None:
 def test_monitor_only_blocks_order_and_cancel() -> None:
     """Read-only account monitoring must reject every order action."""
     errors: list[str] = []
-    engine = SimpleNamespace(
-        monitor_only=True,
-        logger=SimpleNamespace(
-            error=lambda message, *args: errors.append(message % args)
+
+    def record_error(message: str, *args: object) -> None:
+        errors.append(message % args)
+
+    engine = cast(
+        RuntimeEngine,
+        SimpleNamespace(
+            monitor_only=True,
+            logger=SimpleNamespace(error=record_error),
         ),
     )
-    order = SimpleNamespace(order_id=123)
+    order = cast(JQOrder, SimpleNamespace(order_id=123))
 
     assert (
         RuntimeEngine.order(

@@ -50,6 +50,10 @@ def _integer(value: Any, default: int = 0) -> int:
         return int(default)
 
 
+def _noop(*args: Any, **kwargs: Any) -> None:
+    """JoinQuant 中被兼容层忽略的全局函数占位实现。"""
+
+
 def load_strategy_module(
     path: Path,
     params: dict[str, Any] | None = None,
@@ -270,9 +274,8 @@ class RuntimeEngine:
             0.0,
         )
 
-        latest = getattr(strategy_g, "latest", {})
-        if not isinstance(latest, dict):
-            latest = {}
+        raw_latest = getattr(strategy_g, "latest", None)
+        latest: dict[str, Any] = raw_latest if isinstance(raw_latest, dict) else {}
         tick = self.feed.latest.get(code)
         bid = _number(latest.get("bid"), getattr(tick, "b1_p", 0.0))
         ask = _number(latest.get("ask"), getattr(tick, "a1_p", 0.0))
@@ -312,9 +315,8 @@ class RuntimeEngine:
             market_value / max_inventory if max_inventory > 0 else 0.0
         )
 
-        adverse = getattr(strategy_g, "adverse_state", {})
-        if not isinstance(adverse, dict):
-            adverse = {}
+        raw_adverse = getattr(strategy_g, "adverse_state", None)
+        adverse: dict[str, Any] = raw_adverse if isinstance(raw_adverse, dict) else {}
         risk = {
             "day_stop": bool(getattr(strategy_g, "day_stop", False)),
             "forced_exit": bool(getattr(strategy_g, "forced_exit", False)),
@@ -540,32 +542,36 @@ class RuntimeEngine:
         return self.now
 
     def _bind_strategy_globals(self) -> None:
-        strategy = self.strategy
-        strategy.g = SimpleNamespace()
-        strategy.log = self.logger
-        strategy.set_benchmark = lambda *args, **kwargs: None
-        strategy.set_option = self._set_option
-        strategy.set_subportfolios = self._set_subportfolios
-        strategy.OrderCost = OrderCost
-        strategy.SubPortfolioConfig = SubPortfolioConfig
-        strategy.FixedSlippage = FixedSlippage
-        strategy.LimitOrderStyle = LimitOrderStyle
-        strategy.set_order_cost = lambda *args, **kwargs: None
-        strategy.set_slippage = lambda *args, **kwargs: None
-        strategy.run_daily = self.run_daily
-        strategy.subscribe = self.subscribe
-        strategy.read_file = self.read_file
-        strategy.get_extras = self.get_extras
-        strategy.get_security_info = self.feed.instrument_info
-        strategy.get_current_tick = self.get_current_tick
-        strategy.get_current_data = self.get_current_data
-        strategy.get_open_orders = self.get_open_orders
-        strategy.get_orders = self.get_orders
-        strategy.get_trades = self.get_trades
-        strategy.cancel_order = self.cancel_order
-        strategy.order = self.order
-        strategy.order_target = self.order_target
-        strategy.record = self.record
+        """向策略模块注入 JoinQuant 兼容全局对象。"""
+        injected: dict[str, Any] = {
+            "g": SimpleNamespace(),
+            "log": self.logger,
+            "set_benchmark": _noop,
+            "set_option": self._set_option,
+            "set_subportfolios": self._set_subportfolios,
+            "OrderCost": OrderCost,
+            "SubPortfolioConfig": SubPortfolioConfig,
+            "FixedSlippage": FixedSlippage,
+            "LimitOrderStyle": LimitOrderStyle,
+            "set_order_cost": _noop,
+            "set_slippage": _noop,
+            "run_daily": self.run_daily,
+            "subscribe": self.subscribe,
+            "read_file": self.read_file,
+            "get_extras": self.get_extras,
+            "get_security_info": self.feed.instrument_info,
+            "get_current_tick": self.get_current_tick,
+            "get_current_data": self.get_current_data,
+            "get_open_orders": self.get_open_orders,
+            "get_orders": self.get_orders,
+            "get_trades": self.get_trades,
+            "cancel_order": self.cancel_order,
+            "order": self.order,
+            "order_target": self.order_target,
+            "record": self.record,
+        }
+        for name, value in injected.items():
+            setattr(self.strategy, name, value)
 
     def _set_option(self, key: str, value: Any) -> None:
         self.options[str(key)] = value
@@ -1007,7 +1013,10 @@ class RuntimeEngine:
                 if stamp - last_order_refresh >= 0.5:
                     last_order_refresh = stamp
                     try:
-                        self.broker.refresh(now, force=True)
+                        if isinstance(self.broker, XtQuantBroker):
+                            self.broker.refresh(now, force=True)
+                        else:
+                            self.broker.refresh(now)
                         strategy_g.last_open_orders = list(
                             self.broker.get_open_orders()
                         )
@@ -1077,7 +1086,7 @@ class RuntimeEngine:
         )
         self.strategy.initialize(self.context)
         self._publish_dashboard(force=True)
-        current_day = None
+        current_day: dt.date | None = None
         ticks = 0
         for tick in self.feed.events():
             if current_day is not None and tick.dt.date() != current_day:
@@ -1163,7 +1172,8 @@ class RuntimeEngine:
             本次运行的结果摘要。
         """
         self.broker.refresh(self.now)
-        output = Path(self.settings.runtime.output_dir)
+        runtime = self.settings.runtime
+        output = Path(runtime.output_dir or runtime.log_dir)
         output.mkdir(parents=True, exist_ok=True)
         pd.DataFrame(getattr(self.broker, "fills", [])).to_csv(
             output / "fills.csv", index=False, encoding="utf-8-sig"

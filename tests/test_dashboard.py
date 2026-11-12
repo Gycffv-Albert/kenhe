@@ -6,6 +6,8 @@ import json
 import threading
 from urllib.request import urlopen
 
+import pytest
+
 from etfmm import dashboard as dashboard_module
 from etfmm.dashboard import PnLDashboardServer
 
@@ -54,7 +56,9 @@ def test_dashboard_stop_releases_server() -> None:
     assert not server.running
 
 
-def test_dashboard_opens_browser_when_enabled(monkeypatch) -> None:
+def test_dashboard_opens_browser_when_enabled(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """验证启用后会自动打开监控页面地址。"""
     opened: list[str] = []
     opened_event = threading.Event()

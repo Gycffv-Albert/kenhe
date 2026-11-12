@@ -6,16 +6,16 @@ import datetime as dt
 import json
 import re
 from pathlib import Path
-from typing import Annotated, Any
+from typing import Annotated, Any, override
 
 import typer
-from click import Argument, Context, HelpFormatter
+from typer._click import Command, Context, HelpFormatter
 from typer._click.exceptions import (
     ClickException,
     NoArgsIsHelpError,
     UsageError,
 )
-from typer.core import TyperCommand, TyperGroup
+from typer.core import TyperArgument, TyperCommand, TyperGroup, TyperOption
 from typer.exceptions import Abort, Exit
 from xtquant import xtdata
 
@@ -143,9 +143,10 @@ DashboardPortOption = Annotated[
 ]
 
 
-class _ChineseHelpMixin:
+class _ChineseHelpMixin(Command):
     """提供 Typer/Click 的中文帮助标题和帮助选项。"""
 
+    @override
     def format_usage(self, ctx: Context, formatter: HelpFormatter) -> None:
         """输出中文用法行。
 
@@ -170,13 +171,14 @@ class _ChineseHelpMixin:
         options = []
         for param in self.get_params(ctx):
             record = param.get_help_record(ctx)
-            if record is not None and not isinstance(param, Argument):
+            if record is not None and not isinstance(param, TyperArgument):
                 options.append(record)
         if options:
             with formatter.section("选项"):
                 formatter.write_dl(options)
 
-    def get_help_option(self, ctx: Context):
+    @override
+    def get_help_option(self, ctx: Context) -> TyperOption | None:
         """返回使用中文说明的帮助选项。"""
         option = super().get_help_option(ctx)
         if option is not None:
@@ -187,6 +189,7 @@ class _ChineseHelpMixin:
 class ChineseTyperCommand(_ChineseHelpMixin, TyperCommand):
     """使用中文帮助标题的 Typer 子命令。"""
 
+    @override
     def format_options(self, ctx: Context, formatter: HelpFormatter) -> None:
         """输出子命令选项。
 
@@ -200,6 +203,7 @@ class ChineseTyperCommand(_ChineseHelpMixin, TyperCommand):
 class ChineseTyperGroup(_ChineseHelpMixin, TyperGroup):
     """使用中文帮助标题的 Typer 命令组。"""
 
+    @override
     def format_options(self, ctx: Context, formatter: HelpFormatter) -> None:
         """输出命令组选项和子命令列表。
 
@@ -210,6 +214,7 @@ class ChineseTyperGroup(_ChineseHelpMixin, TyperGroup):
         self._format_options(ctx, formatter)
         self.format_commands(ctx, formatter)
 
+    @override
     def format_commands(self, ctx: Context, formatter: HelpFormatter) -> None:
         """输出中文子命令段落。
 

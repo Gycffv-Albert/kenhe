@@ -9,7 +9,7 @@ from collections.abc import Callable
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from importlib.resources import files
-from typing import Any
+from typing import Any, cast, override
 from urllib.parse import urlsplit
 
 SnapshotProvider = Callable[[], dict[str, Any]]
@@ -26,6 +26,11 @@ _STATIC_ROUTES = {
 class _DashboardRequestHandler(BaseHTTPRequestHandler):
     server_version = "etfmm-dashboard"
     sys_version = ""
+
+    @property
+    def dashboard_server(self) -> _DashboardHTTPServer:
+        """返回提供监控快照和静态资源的 HTTP 服务。"""
+        return cast(_DashboardHTTPServer, self.server)
 
     def do_GET(self) -> None:  # noqa: N802
         """响应监控页面静态资源和 JSON 快照请求。"""
@@ -60,7 +65,7 @@ class _DashboardRequestHandler(BaseHTTPRequestHandler):
             )
             return
         asset_name, content_type = route
-        body = self.server.assets[asset_name]
+        body = self.dashboard_server.assets[asset_name]
         self._send_bytes(
             HTTPStatus.OK,
             body,
@@ -70,7 +75,7 @@ class _DashboardRequestHandler(BaseHTTPRequestHandler):
 
     def _send_snapshot(self, *, send_body: bool) -> None:
         try:
-            snapshot = self.server.snapshot_provider()
+            snapshot = self.dashboard_server.snapshot_provider()
         except Exception as exc:
             self._send_json(
                 HTTPStatus.INTERNAL_SERVER_ERROR,
@@ -79,7 +84,7 @@ class _DashboardRequestHandler(BaseHTTPRequestHandler):
             )
             return
         payload = dict(snapshot)
-        payload["dashboard_refresh_seconds"] = self.server.refresh_seconds
+        payload["dashboard_refresh_seconds"] = self.dashboard_server.refresh_seconds
         self._send_json(HTTPStatus.OK, payload, send_body=send_body)
 
     def _send_json(
@@ -125,6 +130,7 @@ class _DashboardRequestHandler(BaseHTTPRequestHandler):
         if send_body:
             self.wfile.write(body)
 
+    @override
     def log_message(self, format: str, *args: Any) -> None:
         return
 

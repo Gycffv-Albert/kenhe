@@ -456,7 +456,7 @@ class QmtFeed:
         self._events: queue.Queue[TickSnapshot] = queue.Queue()
         self._lock = threading.Lock()
         self._subscriptions: dict[str, int | None] = {}
-        self._reverse = {jq_to_qmt(code): code for code in ()}
+        self._reverse: dict[str, str] = {}
         self._details: dict[str, dict[str, Any]] = {}
         self.latest: dict[str, TickSnapshot] = {}
         self._dropped_ticks = 0
@@ -596,6 +596,14 @@ class QmtFeed:
         """线程安全地缓存最新 Tick 快照。"""
         with self._lock:
             self.latest[tick.code] = tick
+
+    def events(self) -> Iterable[TickSnapshot]:
+        """实时行情不提供有限事件序列。
+
+        Raises:
+            NotImplementedError: 实盘行情只能通过 :meth:`poll` 增量读取时抛出。
+        """
+        raise NotImplementedError("实时行情请使用 poll 读取增量 Tick")
 
     def poll(self, timeout: float = 0.0) -> TickSnapshot | None:
         """从行情队列读取一个 Tick。"""

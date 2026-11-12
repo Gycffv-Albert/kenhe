@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import tomllib
 from importlib import metadata
+from pathlib import Path
 
 import pytest
 from pydantic import ValidationError
@@ -32,7 +33,7 @@ def test_installed_version_matches_pyproject() -> None:
     assert metadata.version("etfmm") == pyproject["project"]["version"]
 
 
-def test_output_dir_follows_log_dir(tmp_path) -> None:
+def test_output_dir_follows_log_dir(tmp_path: Path) -> None:
     """验证未配置输出目录时结果文件与日志写入同一目录。"""
     settings = Settings.load(overrides={"runtime": {"log_dir": str(tmp_path / "logs")}})
 
@@ -40,7 +41,7 @@ def test_output_dir_follows_log_dir(tmp_path) -> None:
     assert settings.runtime.output_dir == tmp_path / "logs"
 
 
-def test_output_dir_override_is_kept(tmp_path) -> None:
+def test_output_dir_override_is_kept(tmp_path: Path) -> None:
     """验证显式配置的输出目录不会被日志目录覆盖。"""
     output = tmp_path / "results"
     settings = Settings.load(overrides={"runtime": {"output_dir": str(output)}})
@@ -65,7 +66,7 @@ def test_cli_overrides_beat_yaml() -> None:
     assert settings.strategy.max_order_notional == 1234.0
 
 
-def test_explicit_config_file_is_loaded(tmp_path) -> None:
+def test_explicit_config_file_is_loaded(tmp_path: Path) -> None:
     """验证 --config 指定文件会覆盖默认 YAML。"""
     config = tmp_path / "settings.yaml"
     config.write_text(
@@ -78,7 +79,7 @@ def test_explicit_config_file_is_loaded(tmp_path) -> None:
     assert settings.runtime.starting_cash == 123456.0
 
 
-def test_missing_explicit_config_file_is_rejected(tmp_path) -> None:
+def test_missing_explicit_config_file_is_rejected(tmp_path: Path) -> None:
     """验证不存在的 --config 文件不会被静默忽略。"""
     with pytest.raises(FileNotFoundError):
         Settings.load(tmp_path / "missing.yaml")

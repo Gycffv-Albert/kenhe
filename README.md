@@ -58,6 +58,7 @@ uv run etfmm --help
 uv run pytest
 uv run ruff check .
 uv run ruff format --check .
+uv run pyrefly check
 ```
 
 入口同时支持 `uv run etfmm ...` 与 `uv run python -m etfmm ...`。
@@ -275,7 +276,10 @@ etfmm account-monitor
 uv run pytest
 uv run ruff check .
 uv run ruff format .
+uv run pyrefly check
 ```
+
+类型检查由 `pyrefly` 负责，配置在 `pyproject.toml` 的 `[tool.pyrefly]`：默认使用 `strict` 预设，检查 `src/etfmm` 与 `tests`。策略模块 `strategy_nohedge.py` 依赖运行时注入的 `g` / `log` / `order` 等 JoinQuant 全局对象，静态分析无法解析，因此从检查范围中排除。
 
 现有测试集中在 CLI 参数校验、配置合并与监控台接口，属于冒烟级覆盖；报价、风控与退出流程尚未有自动化测试，改动后建议先用 `qmt-nohedge` 加 `--duration-seconds` 做实盘行情下的短时验证。
 

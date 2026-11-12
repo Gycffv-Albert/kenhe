@@ -7,7 +7,7 @@ import datetime as dt
 import threading
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, TextIO
+from typing import Any, Protocol, TextIO
 
 import pandas as pd
 
@@ -86,8 +86,8 @@ class LimitOrderStyle:
         Args:
             price: 委托限价。
         """
-        self.price = float(price)
-        self.limit_price = float(price)
+        self.price: float = float(price)
+        self.limit_price: float = float(price)
 
 
 class OrderCost:
@@ -105,13 +105,15 @@ class OrderCost:
 class SubPortfolioConfig:
     """JoinQuant 子账户初始化配置。"""
 
-    def __init__(self, **kwargs: Any):
-        """保存传入的子账户字段。
+    def __init__(self, cash: float, type: str):
+        """初始化子账户配置。
 
         Args:
-            **kwargs: 子账户初始化字段。
+            cash: 子账户初始资金。
+            type: 子账户类型，例如 ``stock`` 或 ``futures``。
         """
-        self.__dict__.update(kwargs)
+        self.cash: float = float(cash)
+        self.type: str = str(type)
 
 
 class FixedSlippage:
@@ -155,6 +157,8 @@ class JQOrder:
     finish_time: pd.Timestamp | None = None
     queue_ahead: float = 0.0
     account_kind: str = "stock"
+    is_futures_close: bool = False
+    close_failure_counted: bool = False
 
     @property
     def remaining(self) -> int:
@@ -181,10 +185,17 @@ class SubPortfolio:
         self.type = account_type
 
 
+class AccountView(Protocol):
+    """组合代理依赖的最小账户接口。"""
+
+    total_value: float
+    available_cash: float
+
+
 class Portfolio:
     """兼容 JoinQuant 的账户组合代理。"""
 
-    def __init__(self, broker: Any, starting_cash: float):
+    def __init__(self, broker: AccountView, starting_cash: float):
         """绑定底层交易适配器和初始资金。
 
         Args:
