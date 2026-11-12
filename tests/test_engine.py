@@ -10,7 +10,7 @@ from typing import cast
 
 from etfmm.engine import RuntimeEngine
 from etfmm.feeds import ReplayFeed
-from etfmm.models import JQOrder, LimitOrderStyle, TickSnapshot
+from etfmm.models import JQOrder, LimitOrderStyle, RuntimeLogger, TickSnapshot
 from etfmm.settings import Settings
 
 
@@ -113,3 +113,45 @@ def test_monitor_only_blocks_order_and_cancel() -> None:
     RuntimeEngine.cancel_order(engine, order)
 
     assert len(errors) == 3
+
+
+def test_runtime_log_identifies_failed_stage_and_source(tmp_path: Path) -> None:
+    """行情队列失败时，日志首行足以定位故障，且文件保留完整堆栈。"""
+
+    class FailedFeed(StubFeed):
+        def poll(self, timeout: float) -> TickSnapshot | None:
+            raise OSError("行情队列读取失败")
+
+    settings = Settings.load(
+        overrides={
+            "runtime": {"log_dir": str(tmp_path), "output_dir": str(tmp_path)},
+            "dashboard": {"enabled": False},
+        }
+    )
+    log_path = tmp_path / "strategy_log.txt"
+    logger = RuntimeLogger(echo=False, path=log_path)
+    engine = RuntimeEngine(
+        settings,
+        cast(ReplayFeed, FailedFeed()),
+        logger=logger,
+        require_pcf=False,
+        require_metadata=False,
+    )
+    try:
+        logger.warn("SAMPLE_WARNING 模拟警告")
+        engine.run_live(max_seconds=0)
+    finally:
+        engine.close()
+
+    log_text = log_path.read_text(encoding="utf-8")
+    warning = next(line for line in log_text.splitlines() if "SAMPLE_WARNING" in line)
+    failure = next(
+        line for line in log_text.splitlines() if "RUNTIME_TICK_FAILED" in line
+    )
+    assert "记录位置=test_engine.py:" in warning
+    assert "阶段=读取行情队列" in failure
+    assert "异常=OSError: 行情队列读取失败" in failure
+    assert "出错位置=test_engine.py:" in failure and " poll" in failure
+    assert "处理=主循环继续" in failure
+    assert "Traceback (most recent call last):" in log_text
+    assert "RUNTIME_LIVE_STOP" in log_text

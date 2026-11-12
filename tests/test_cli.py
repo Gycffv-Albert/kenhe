@@ -4,11 +4,13 @@ from __future__ import annotations
 
 import datetime as dt
 import sys
+from pathlib import Path
 
 import pytest
 import typer
 from typer.testing import CliRunner
 
+from etfmm import cli
 from etfmm.cli import (
     LIVE_CONFIRMATION,
     _parse_stop_at,
@@ -17,9 +19,30 @@ from etfmm.cli import (
     app,
     main,
 )
+from etfmm.models import RuntimeLogger
 from etfmm.settings import Settings
 
 runner = CliRunner()
+
+
+def test_qmt_startup_failure_is_written_to_log(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """行情连接在引擎创建前失败时，仍能从日志文件定位原因。"""
+
+    def refuse_connection(**kwargs: object) -> None:
+        raise ConnectionError("行情服务拒绝连接")
+
+    monkeypatch.setattr(cli, "QmtFeed", refuse_connection)
+    path = tmp_path / "strategy_log.txt"
+    logger = RuntimeLogger(echo=False, path=path)
+    with pytest.raises(ConnectionError, match="行情服务拒绝连接"):
+        cli._start_qmt_engine(Settings.load(), logger, live=False, require_pcf=False)
+    summary = path.read_text(encoding="utf-8").splitlines()[0]
+    assert "RUNTIME_START_FAILED" in summary
+    assert "阶段=连接 QMT 行情" in summary
+    assert "异常=ConnectionError: 行情服务拒绝连接" in summary
+    assert "出错位置=test_cli.py:" in summary
 
 
 @pytest.mark.parametrize(

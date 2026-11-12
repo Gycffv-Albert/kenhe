@@ -9,7 +9,6 @@ import json
 import sys
 import threading
 import time
-import traceback
 from collections.abc import Callable
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
@@ -214,7 +213,17 @@ class RuntimeEngine:
         Args:
             error: 异常对象或错误文本。
         """
-        self.error_message = str(error)
+        self.error_message = str(error) or type(error).__name__
+        if isinstance(error, KeyboardInterrupt):
+            self.logger.warn("RUNTIME_INTERRUPTED 用户中断运行 | 处理=关闭运行连接")
+        elif isinstance(error, BaseException):
+            self.logger.exception(
+                "RUNTIME_FAILED 运行异常终止 | 处理=关闭运行连接", error=error
+            )
+        else:
+            self.logger.error(
+                "RUNTIME_FAILED 运行异常终止 | 原因=%s", self.error_message
+            )
         self.finished_at = dt.datetime.now().astimezone()
         self._set_status("error")
 
@@ -837,18 +846,22 @@ class RuntimeEngine:
             lag = max(0.0, (now - callback_time).total_seconds())
             name = getattr(callback, "__name__", type(callback).__name__)
             logged_key = (now.strftime("%Y%m%d"), name)
-            self._set_now(callback_time)
-            if lag > HEARTBEAT_SECONDS:
-                caught_up += 1
-            elif logged_key not in self._callback_logged:
-                self._callback_logged.add(logged_key)
-                self.logger.info(
-                    "RUNTIME_CALLBACK 执行定时回调 name=%s scheduled=%s lag=%.0fs",
-                    name,
-                    scheduled_time.strftime("%H:%M"),
-                    lag,
-                )
-            callback(self.context)
+            try:
+                self._set_now(callback_time)
+                if lag > HEARTBEAT_SECONDS:
+                    caught_up += 1
+                elif logged_key not in self._callback_logged:
+                    self._callback_logged.add(logged_key)
+                    self.logger.info(
+                        "RUNTIME_CALLBACK 执行定时回调 name=%s scheduled=%s lag=%.0fs",
+                        name,
+                        scheduled_time.strftime("%H:%M"),
+                        lag,
+                    )
+                callback(self.context)
+            except Exception as exc:
+                exc.add_note(f"定时回调={name} 计划时间={callback_time}")
+                raise
             self._set_now(original)
         if caught_up:
             self.logger.warn(
@@ -1143,47 +1156,56 @@ class RuntimeEngine:
         self._last_tick_monotonic = time.monotonic()
         stop_reason = "unknown"
         tick_errors = 0
+        last_tick_error: tuple[str, type[Exception], str] | None = None
         while True:
             now = pd.Timestamp.now()
             # 单个 Tick 处理异常不能终止整个实盘循环：策略或券商适配层
             # 的任何一次未捕获异常都会让进程在收盘前静默退出，之后既无
             # 买单也无卖单。这里隔离异常、记录 traceback 并继续运行。
+            phase = "切换交易日"
+            tick = None
             try:
                 self._day_start(now.date())
+                phase = "刷新账户快照"
                 self._set_now(now)
+                phase = "执行定时回调"
                 self._run_due_callbacks(now)
+                phase = "读取行情队列"
                 tick = self.feed.poll(
                     timeout=self.settings.runtime.poll_timeout_seconds
                 )
                 if tick is not None:
+                    phase = "处理 Tick 与策略决策"
                     self._process_tick(tick)
             except Exception as exc:
                 tick_errors += 1
                 self.error_message = repr(exc)
-                if tick_errors == 1 or tick_errors % 20 == 0:
-                    self.logger.error(
-                        "RUNTIME_TICK_FAILED Tick 处理异常已隔离 "
-                        "count=%d now=%s error=%r\n%s",
+                signature = (phase, type(exc), str(exc))
+                if signature != last_tick_error or tick_errors % 20 == 0:
+                    self.logger.exception(
+                        "RUNTIME_TICK_FAILED 实时循环本轮失败 | 阶段=%s | "
+                        "累计异常=%d | 标的=%s | 行情时间=%s | 处理=主循环继续",
+                        phase,
                         tick_errors,
-                        now,
-                        exc,
-                        traceback.format_exc(),
+                        tick.code if tick is not None else "-",
+                        tick.dt if tick is not None else "-",
+                        error=exc,
                     )
+                last_tick_error = signature
             now = pd.Timestamp.now()
             try:
                 self._check_feed_watchdog(now)
             except Exception as exc:
-                self.logger.error(
-                    "RUNTIME_WATCHDOG_FAILED 行情看门狗异常 error=%r\n%s",
-                    exc,
-                    traceback.format_exc(),
+                self.logger.exception(
+                    "RUNTIME_WATCHDOG_FAILED 行情看门狗检查失败 | 处理=主循环继续",
+                    error=exc,
                 )
             try:
                 self._publish_dashboard()
             except Exception as exc:
-                self.logger.error(
-                    "RUNTIME_DASHBOARD_FAILED 监控快照发布异常 error=%r",
-                    exc,
+                self.logger.exception(
+                    "RUNTIME_DASHBOARD_FAILED 发布监控快照失败 | 处理=主循环继续",
+                    error=exc,
                 )
             if stop_at is not None and now.time() >= stop_at:
                 stop_reason = "stop_at"

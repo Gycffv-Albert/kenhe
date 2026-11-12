@@ -4,9 +4,12 @@ from __future__ import annotations
 
 import contextlib
 import datetime as dt
+import sys
 import threading
+import traceback
 from dataclasses import dataclass, field
 from pathlib import Path
+from types import FrameType
 from typing import Any, Protocol, TextIO
 
 import pandas as pd
@@ -251,12 +254,23 @@ class RuntimeLogger:
             self._file_disabled = True
             self._emit(
                 "ERROR",
-                f"LOG_FILE_DISABLED 日志文件写入已禁用 path={self.path} error={exc}",
+                f"LOG_FILE_DISABLED 日志文件写入失败 path={self.path} "
+                f"原因={exc!r} | 处理=停止写文件，日志继续保留在内存",
+                caller=sys._getframe(),
             )
 
-    def _emit(self, level: str, message: str) -> None:
+    def _emit(
+        self, level: str, message: str, *, caller: FrameType | None = None
+    ) -> None:
         with self._lock:
             timestamp = dt.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+            if caller is not None:
+                summary, newline, details = message.partition("\n")
+                source = Path(caller.f_code.co_filename).name
+                message = (
+                    f"{summary} | 记录位置={source}:{caller.f_lineno} "
+                    f"{caller.f_code.co_name}{newline}{details}"
+                )
             line = f"{timestamp} - {level} - {message}"
             self.lines.append(line)
             if self.echo:
@@ -293,7 +307,9 @@ class RuntimeLogger:
             message: 支持百分号格式化的日志模板。
             *args: 日志模板参数。
         """
-        self._emit("WARNING", message % args if args else str(message))
+        self._emit(
+            "WARNING", message % args if args else str(message), caller=sys._getframe(1)
+        )
 
     def error(self, message: str, *args: Any) -> None:
         """记录 ERROR 级别日志。
@@ -302,7 +318,24 @@ class RuntimeLogger:
             message: 支持百分号格式化的日志模板。
             *args: 日志模板参数。
         """
-        self._emit("ERROR", message % args if args else str(message))
+        self._emit(
+            "ERROR", message % args if args else str(message), caller=sys._getframe(1)
+        )
+
+    def exception(self, message: str, *args: Any, error: BaseException) -> None:
+        """在首行记录异常原因和出错位置，随后附上完整异常堆栈。"""
+        trace = traceback.TracebackException.from_exception(error)
+        cause = " ".join(str(error).splitlines()) or "异常未提供详细说明"
+        summary = message % args if args else message
+        summary += f" | 异常={type(error).__name__}: {cause}"
+        if trace.stack:
+            origin = trace.stack[-1]
+            summary += f" | 出错位置={Path(origin.filename).name}:{origin.lineno} {origin.name}"
+        self._emit(
+            "ERROR",
+            summary + "\n" + "".join(trace.format()).rstrip(),
+            caller=sys._getframe(1),
+        )
 
     def close(self) -> None:
         """关闭日志文件句柄。"""

@@ -601,16 +601,19 @@ class _TraderCallback:
 
     def on_order_error(self, error: Any) -> None:
         self.logger.error(
-            "QMT_ORDER_ERROR 委托错误 id=%s msg=%s",
-            getattr(error, "error_id", ""),
-            getattr(error, "error_msg", ""),
+            "QMT_ORDER_ERROR 券商委托错误回报 | 委托编号=%s | 错误码=%s | 原因=%s",
+            getattr(error, "order_id", "-") or "-",
+            getattr(error, "error_id", "-"),
+            getattr(error, "error_msg", "") or "券商未提供原因",
         )
 
     def on_cancel_error(self, error: Any) -> None:
         self.logger.error(
-            "QMT_CANCEL_ERROR 撤单错误 id=%s msg=%s",
-            getattr(error, "error_id", ""),
-            getattr(error, "error_msg", ""),
+            "QMT_CANCEL_ERROR 券商撤单错误回报 | 委托编号=%s | 错误码=%s | "
+            "原因=%s | 处理=以委托查询确认原单状态",
+            getattr(error, "order_id", "-") or "-",
+            getattr(error, "error_id", "-"),
+            getattr(error, "error_msg", "") or "券商未提供原因",
         )
 
 
@@ -873,15 +876,16 @@ class XtQuantBroker(BrokerBase):
         if self.futures_account is not None:
             accounts.append(self.futures_account)
         raw_orders: list[Any] = []
-        all_ok = True
+        failures: list[str] = []
         for account in accounts:
             try:
                 result = self.trader.query_stock_orders(account)
                 if result is None:
-                    raise RuntimeError("QMT 委托查询返回空对象")
+                    raise RuntimeError("query_stock_orders 返回 None，委托列表未确认")
                 raw_orders.extend(list(result))
             except Exception as exc:
-                all_ok = False
+                account_kind = "股票" if account is self.stock_account else "期货"
+                failures.append(f"{account_kind}账户 {exc!r}")
                 stamp = time.monotonic()
                 if (
                     stamp - self._last_order_error_at
@@ -894,11 +898,11 @@ class XtQuantBroker(BrokerBase):
                         exc,
                     )
                     self._last_order_error_at = stamp
-        if not all_ok:
+        if failures:
             # 查询失败不能视为没有委托。保留此前的活动订单集合和本地新提交的
             # 订单，直到完整查询成功。
             self._active_order_ids.update(self._local_open_since)
-            raise RuntimeError("QMT 委托查询不完整")
+            raise RuntimeError("QMT 委托查询不完整 | " + " | ".join(failures))
 
         active_ids: set[int] = set()
         seen_ids: set[int] = set()
@@ -1108,16 +1112,21 @@ class XtQuantBroker(BrokerBase):
         if delta == 0:
             return None
         self.refresh()
+        position_age = time.monotonic() - self._last_positions_success
         if (
             self._last_positions_success <= 0
-            or time.monotonic() - self._last_positions_success
-            > self.settings.position_refresh_seconds
+            or position_age > self.settings.position_refresh_seconds
         ):
             self.logger.error(
-                "QMT_ORDER_BLOCKED_STALE_POSITIONS 持仓快照已过期，禁止下单 "
-                "security=%s delta=%d",
+                "QMT_ORDER_BLOCKED_STALE_POSITIONS 持仓快照不可用 | 标的=%s | "
+                "方向=%s | 数量=%d | 原因=%s | 有效期=%.2f秒 | 处理=本次未下单",
                 security,
-                delta,
+                "买入" if delta > 0 else "卖出",
+                abs(delta),
+                f"最近一次成功刷新已过去 {position_age:.2f} 秒"
+                if self._last_positions_success > 0
+                else "尚无成功的持仓查询",
+                self.settings.position_refresh_seconds,
             )
             return None
         qmt_code = jq_to_qmt(security)
@@ -1159,26 +1168,27 @@ class XtQuantBroker(BrokerBase):
         if order_id is None or int(order_id) < 0:
             if outcome_unknown:
                 self.logger.error(
-                    "QMT_ORDER_OUTCOME_UNKNOWN 委托提交异常，结果未知，"
-                    "已放弃且不重发 security=%s delta=%d type=%s error=%s；"
-                    "请人工核对账户委托，防止重复下单。",
+                    "QMT_ORDER_OUTCOME_UNKNOWN 委托提交结果未知 | 标的=%s | "
+                    "方向=%s | 数量=%d | 限价=%.6f | 类型=%s | 原因=%r | "
+                    "处理=本次调用未重发，需核对券商当日委托",
                     security,
-                    delta,
+                    "买入" if delta > 0 else "卖出",
+                    abs(delta),
+                    limit,
                     order_type,
                     last_error,
                 )
                 return None
-            suffix = (
-                f" error={last_error}"
-                if last_error is not None
-                else f" order_id={order_id}"
-            )
             self.logger.error(
-                "QMT_ORDER_REJECTED 委托被拒绝 security=%s delta=%d type=%s%s",
+                "QMT_ORDER_REJECTED 报单接口未返回有效委托编号 | 标的=%s | "
+                "方向=%s | 数量=%d | 限价=%.6f | 类型=%s | 接口返回=%s | "
+                "原因=接口未提供拒单详情，可核对券商错误回报",
                 security,
-                delta,
+                "买入" if delta > 0 else "卖出",
+                abs(delta),
+                limit,
                 order_type,
-                suffix,
+                order_id,
             )
             return None
         order = JQOrder(
@@ -1294,7 +1304,8 @@ class XtQuantBroker(BrokerBase):
         )
         if result is not None and int(result) < 0:
             self.logger.error(
-                "QMT_CANCEL_REJECTED 撤单被拒绝 order_id=%s security=%s code=%s",
+                "QMT_CANCEL_REJECTED 撤单请求失败 | 委托编号=%s | 标的=%s | "
+                "接口返回=%s | 处理=原单撤销未确认，等待券商回报",
                 order.order_id,
                 order.security,
                 result,

@@ -660,6 +660,7 @@ def _open_orders():
         orders = _normalize_orders(raw)
     except Exception as exc:
         g.last_order_query_ok = False
+        g.last_order_query_error = str(exc) or type(exc).__name__
         g.order_query_failures = int(
             getattr(g, 'order_query_failures', 0)
         ) + 1
@@ -683,6 +684,7 @@ def _open_orders():
     g.order_query_failures = 0
     g.order_query_unknown = False
     g.last_order_query_ok = True
+    g.last_order_query_error = None
     g.last_open_orders = list(orders)
     if previous_failures or previous_unknown:
         log.warn(
@@ -913,8 +915,9 @@ def _liquidate(context):
             'exit_block',
             'order_query',
             '%s ETF_EXIT_WAIT_ORDER_QUERY 等待订单查询；'
-            '暂不提交新的退出委托。',
+            '暂不提交新的退出委托 | 原因=%s',
             now.strftime('%H:%M:%S'),
+            getattr(g, 'last_order_query_error', None) or '尚未取得有效委托快照',
             level='error',
             repeat_seconds=CFG['exit_alert_interval_seconds'],
         )
@@ -2132,10 +2135,11 @@ def _handle_decision(context):
             'order_query',
             'blocked',
             '%s ETF_ORDER_QUERY_BLOCK 订单查询不可用；已暂停报价 '
-            'failures=%d unknown=%s',
+            'failures=%d unknown=%s | 原因=%s',
             stamp,
             int(getattr(g, 'order_query_failures', 0)),
             bool(getattr(g, 'order_query_unknown', False)),
+            getattr(g, 'last_order_query_error', None) or '尚未取得有效委托快照',
             level='error',
             repeat_seconds=CFG['decision_log_interval_seconds'],
         )

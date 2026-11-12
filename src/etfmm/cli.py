@@ -418,6 +418,45 @@ def _run_replay(
         engine.close()
 
 
+def _start_qmt_engine(
+    settings: Settings,
+    logger: RuntimeLogger,
+    *,
+    live: bool,
+    require_pcf: bool,
+    monitor_only: bool = False,
+) -> RuntimeEngine:
+    """构造 QMT 运行时，记录启动过程中具体失败的阶段。"""
+    phase = "连接 QMT 行情"
+    try:
+        feed = QmtFeed(
+            ip=settings.qmt.ip,
+            port=settings.qmt.port,
+            logger=logger,
+            settings=settings.feed,
+        )
+        phase = "初始化策略和交易运行时"
+        return RuntimeEngine(
+            settings,
+            feed,
+            live=live,
+            monitor_only=monitor_only,
+            logger=logger,
+            require_pcf=require_pcf,
+            require_metadata=require_pcf,
+        )
+    except Exception as exc:
+        logger.exception(
+            "RUNTIME_START_FAILED 启动失败 | 阶段=%s | 行情地址=%s:%s | 处理=启动终止",
+            phase,
+            settings.qmt.ip,
+            settings.qmt.port,
+            error=exc,
+        )
+        logger.close()
+        raise
+
+
 def _run_qmt(
     settings: Settings,
     *,
@@ -454,19 +493,11 @@ def _run_qmt(
         duration_seconds if duration_seconds is not None else "-",
         settings.runtime.output_dir,
     )
-    feed = QmtFeed(
-        ip=settings.qmt.ip,
-        port=settings.qmt.port,
-        logger=logger,
-        settings=settings.feed,
-    )
-    engine = RuntimeEngine(
+    engine = _start_qmt_engine(
         settings,
-        feed,
+        logger,
         live=live,
-        logger=logger,
         require_pcf=require_pcf,
-        require_metadata=require_pcf,
     )
     dashboard: PnLDashboardServer | None = None
     if settings.dashboard.enabled:
@@ -521,20 +552,12 @@ def _run_account_monitor(
         duration_seconds if duration_seconds is not None else "-",
         stop_at or "-",
     )
-    feed = QmtFeed(
-        ip=settings.qmt.ip,
-        port=settings.qmt.port,
-        logger=logger,
-        settings=settings.feed,
-    )
-    engine = RuntimeEngine(
+    engine = _start_qmt_engine(
         settings,
-        feed,
+        logger,
         live=True,
         monitor_only=True,
-        logger=logger,
         require_pcf=False,
-        require_metadata=False,
     )
     dashboard: PnLDashboardServer | None = None
     if settings.dashboard.enabled:
