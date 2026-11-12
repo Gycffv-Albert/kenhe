@@ -1,0 +1,19 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+
+# Runtime artifacts
+runtime_output/
+logs/
+*.log
+
+# Local machine / account specific config
+config/*.local.*
+!config/*.example.*
+
+# Editors
+.vscode/
+.idea/
