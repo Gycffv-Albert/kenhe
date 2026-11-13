@@ -21,7 +21,7 @@ from xtquant import xtdata
 
 from .dashboard import PnLDashboardServer
 from .engine import RuntimeEngine
-from .feeds import QmtFeed, ReplayFeed, load_contract_metadata
+from .feeds import QmtFeed
 from .models import RuntimeLogger
 from .settings import ExecutionMode, Settings
 from .symbols import jq_to_qmt
@@ -243,7 +243,7 @@ class ChineseTyperGroup(_ChineseHelpMixin, TyperGroup):
 app = typer.Typer(
     name=APP_NAME,
     cls=ChineseTyperGroup,
-    help="JoinQuant 兼容 ETF 策略的回放、本地模拟和 MiniQMT 运行入口。",
+    help="ETF 做市策略的 MiniQMT 模拟、实盘和账户监控入口。",
     options_metavar="[选项]",
     subcommand_metavar="命令 [参数]...",
     no_args_is_help=True,
@@ -372,50 +372,6 @@ def _require_live_confirmation(value: str) -> None:
             f"请传入 --live-confirm {LIVE_CONFIRMATION}",
             param_hint="--live-confirm",
         )
-
-
-def _run_replay(
-    settings: Settings,
-    *,
-    data_dir: Path,
-    start: str,
-    end: str,
-) -> dict[str, Any]:
-    """执行本地 Tick 文件回放。
-
-    Args:
-        settings: 本次运行配置。
-        data_dir: Tick 文件目录。
-        start: 起始日期。
-        end: 结束日期。
-
-    Returns:
-        回放结果摘要。
-    """
-    logger = RuntimeLogger(path=settings.runtime.log_dir / "strategy_log.txt")
-    logger.info(
-        "RUNTIME_CLI 启动回放 data_dir=%s start=%s end=%s capital=%.2f "
-        "execution_mode=%s output=%s",
-        data_dir,
-        start or "-",
-        end or "-",
-        settings.runtime.starting_cash,
-        settings.runtime.execution_mode.value,
-        settings.runtime.output_dir,
-    )
-    feed = ReplayFeed(
-        data_dir,
-        start_date=start or None,
-        end_date=end or None,
-        contract_metadata=load_contract_metadata(settings.runtime.metadata_path),
-        logger=logger,
-        settings=settings.feed,
-    )
-    engine = RuntimeEngine(settings, feed, live=False, logger=logger)
-    try:
-        return engine.run_replay()
-    finally:
-        engine.close()
 
 
 def _start_qmt_engine(
@@ -635,68 +591,6 @@ def _echo_result(result: dict[str, Any]) -> None:
         result: 待输出的结果字典。
     """
     typer.echo(json.dumps(result, ensure_ascii=False, indent=2))
-
-
-@app.command(
-    "replay",
-    cls=ChineseTyperCommand,
-    help="回放本地 QMT 风格 Tick 文件。",
-    options_metavar="[选项]",
-)
-def replay(
-    data_dir: Annotated[
-        Path,
-        typer.Option(
-            "--data-dir",
-            exists=True,
-            file_okay=False,
-            resolve_path=True,
-            help="包含 .parquet、.csv 或 .jsonl Tick 文件的目录。",
-        ),
-    ],
-    config: ConfigOption = None,
-    strategy: StrategyOption = None,
-    pcf: PcfOption = None,
-    metadata: MetadataOption = None,
-    capital: CapitalOption = None,
-    execution_mode: ExecutionModeOption = None,
-    start: Annotated[
-        str, typer.Option("--start", help="起始日期，格式为 YYYYMMDD。")
-    ] = "",
-    end: Annotated[str, typer.Option("--end", help="结束日期，格式为 YYYYMMDD。")] = "",
-    output: OutputOption = None,
-) -> None:
-    """回放本地 Tick 数据并输出结果摘要。
-
-    Args:
-        data_dir: Tick 文件目录。
-        config: 显式 YAML 配置文件。
-        strategy: 策略模块路径。
-        pcf: PCF 文件路径。
-        metadata: 合约元数据文件路径。
-        capital: 初始资金。
-        execution_mode: 模拟成交模式。
-        start: 起始日期。
-        end: 结束日期。
-        output: 输出目录。
-    """
-    settings = _load_settings(
-        config,
-        execution_mode=execution_mode,
-        capital=capital,
-        output=output,
-        strategy=strategy,
-        pcf=pcf,
-        metadata=metadata,
-    )
-    _echo_result(
-        _run_replay(
-            settings,
-            data_dir=data_dir,
-            start=start,
-            end=end,
-        )
-    )
 
 
 @app.command(

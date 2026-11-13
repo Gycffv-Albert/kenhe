@@ -1,15 +1,15 @@
-"""回放引擎集成测试。"""
+"""QMT 运行引擎离线集成测试。"""
 
 from __future__ import annotations
 
 import datetime as dt
-from collections.abc import Iterable, Iterator
+from collections.abc import Iterable
 from pathlib import Path
 from types import SimpleNamespace
-from typing import cast
+from typing import cast, override
 
 from etfmm.engine import RuntimeEngine
-from etfmm.feeds import ReplayFeed
+from etfmm.feeds import QmtFeed
 from etfmm.models import JQOrder, LimitOrderStyle, RuntimeLogger, TickSnapshot
 from etfmm.settings import Settings
 
@@ -21,9 +21,9 @@ class StubFeed:
         """初始化空的最新行情映射。"""
         self.latest: dict[str, TickSnapshot] = {}
 
-    def events(self) -> Iterator[TickSnapshot]:
-        """返回空回放序列。"""
-        return iter(())
+    def poll(self, timeout: float) -> TickSnapshot | None:
+        """模拟实时行情队列暂时没有 Tick。"""
+        return None
 
     def subscribe(self, codes: Iterable[str]) -> None:
         """接受订阅请求但不产生数据。"""
@@ -43,8 +43,8 @@ class StubFeed:
         """释放空行情源。"""
 
 
-def test_empty_replay_builds_runtime_snapshot(tmp_path: Path) -> None:
-    """验证配置、策略加载、回放汇总和监控快照可完整走通。"""
+def test_qmt_paper_builds_runtime_snapshot(tmp_path: Path) -> None:
+    """验证配置、策略加载、模拟运行汇总和监控快照可完整走通。"""
     strategy = Path("src/etfmm/strategy_nohedge.py").resolve()
     settings = Settings.load(
         overrides={
@@ -59,12 +59,12 @@ def test_empty_replay_builds_runtime_snapshot(tmp_path: Path) -> None:
     )
     engine = RuntimeEngine(
         settings,
-        cast(ReplayFeed, StubFeed()),
+        cast(QmtFeed, StubFeed()),
         require_pcf=False,
         require_metadata=False,
     )
     try:
-        summary = engine.run_replay()
+        summary = engine.run_live(max_seconds=0)
         snapshot = engine.dashboard_snapshot()
     finally:
         engine.close()
@@ -119,6 +119,7 @@ def test_runtime_log_identifies_failed_stage_and_source(tmp_path: Path) -> None:
     """行情队列失败时，日志首行足以定位故障，且文件保留完整堆栈。"""
 
     class FailedFeed(StubFeed):
+        @override
         def poll(self, timeout: float) -> TickSnapshot | None:
             raise OSError("行情队列读取失败")
 
@@ -132,7 +133,7 @@ def test_runtime_log_identifies_failed_stage_and_source(tmp_path: Path) -> None:
     logger = RuntimeLogger(echo=False, path=log_path)
     engine = RuntimeEngine(
         settings,
-        cast(ReplayFeed, FailedFeed()),
+        cast(QmtFeed, FailedFeed()),
         logger=logger,
         require_pcf=False,
         require_metadata=False,

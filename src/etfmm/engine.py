@@ -1,4 +1,4 @@
-"""本地回放与 QMT 共用的 JoinQuant 兼容事件引擎。"""
+"""MiniQMT 行情、交易和策略调度的事件引擎。"""
 
 from __future__ import annotations
 
@@ -18,12 +18,10 @@ import numpy as np
 import pandas as pd
 
 from .brokers import BrokerBase, PaperBroker, XtQuantBroker
-from .feeds import QmtFeed, ReplayFeed
+from .feeds import QmtFeed
 from .models import (
-    FixedSlippage,
     JQOrder,
     LimitOrderStyle,
-    OrderCost,
     Portfolio,
     RuntimeLogger,
     SubPortfolioConfig,
@@ -50,10 +48,6 @@ def _integer(value: Any, default: int = 0) -> int:
         return int(default)
 
 
-def _noop(*args: Any, **kwargs: Any) -> None:
-    """JoinQuant 中被兼容层忽略的全局函数占位实现。"""
-
-
 def load_strategy_module(
     path: Path,
     params: dict[str, Any] | None = None,
@@ -70,8 +64,6 @@ def load_strategy_module(
     Raises:
         RuntimeError: 无法为策略文件创建加载器时抛出。
     """
-    jqdata = ModuleType("jqdata")
-    sys.modules["jqdata"] = jqdata
     spec = importlib.util.spec_from_file_location("etfmm_strategy", str(path))
     if spec is None or spec.loader is None:
         raise RuntimeError(f"无法加载策略文件：{path}")
@@ -89,7 +81,7 @@ class RuntimeEngine:
     def __init__(
         self,
         settings: Settings,
-        feed: ReplayFeed | QmtFeed,
+        feed: QmtFeed,
         *,
         live: bool = False,
         monitor_only: bool = False,
@@ -101,7 +93,7 @@ class RuntimeEngine:
 
         Args:
             settings: 完整运行时配置。
-            feed: 本地回放或 QMT 行情源。
+            feed: QMT 实时行情源。
             live: 是否启用实盘交易。
             monitor_only: 是否仅监控真实账户并禁止所有下单、撤单操作。
             logger: 可选的共享日志记录器。
@@ -157,7 +149,6 @@ class RuntimeEngine:
         self._last_heartbeat_at: pd.Timestamp | None = None
         self._callback_logged: set[tuple[str, str]] = set()
         self.records: list[dict[str, Any]] = []
-        self.options: dict[str, Any] = {}
         self.started_at = dt.datetime.now().astimezone()
         self.run_start_equity: float | None = None
         self.finished_at: dt.datetime | None = None
@@ -556,15 +547,9 @@ class RuntimeEngine:
         injected: dict[str, Any] = {
             "g": SimpleNamespace(),
             "log": self.logger,
-            "set_benchmark": _noop,
-            "set_option": self._set_option,
             "set_subportfolios": self._set_subportfolios,
-            "OrderCost": OrderCost,
             "SubPortfolioConfig": SubPortfolioConfig,
-            "FixedSlippage": FixedSlippage,
             "LimitOrderStyle": LimitOrderStyle,
-            "set_order_cost": _noop,
-            "set_slippage": _noop,
             "run_daily": self.run_daily,
             "subscribe": self.subscribe,
             "read_file": self.read_file,
@@ -582,10 +567,6 @@ class RuntimeEngine:
         }
         for name, value in injected.items():
             setattr(self.strategy, name, value)
-
-    def _set_option(self, key: str, value: Any) -> None:
-        self.options[str(key)] = value
-        self.logger.info("RUNTIME_OPTION 设置运行选项 key=%s value=%s", key, value)
 
     def _set_subportfolios(self, configs: list[SubPortfolioConfig]) -> None:
         self.broker.set_subportfolios(configs)
@@ -1096,38 +1077,6 @@ class RuntimeEngine:
             "equity": float(self.broker.total_value),
             "available_cash": float(self.broker.available_cash),
         }
-
-    def run_replay(self) -> dict[str, Any]:
-        """执行完整本地回放并写出结果文件。
-
-        Returns:
-            回放结果摘要。
-        """
-        self._set_status("running")
-        self.logger.info(
-            "RUNTIME_REPLAY_START 回放开始 mode=%s",
-            self.settings.runtime.execution_mode.value,
-        )
-        self.strategy.initialize(self.context)
-        self._publish_dashboard(force=True)
-        current_day: dt.date | None = None
-        ticks = 0
-        for tick in self.feed.events():
-            if current_day is not None and tick.dt.date() != current_day:
-                self._finish_day(pd.Timestamp(current_day).strftime("%Y%m%d"))
-            current_day = tick.dt.date()
-            self._process_tick(tick)
-            ticks += 1
-        if current_day is not None:
-            self._finish_day(pd.Timestamp(current_day).strftime("%Y%m%d"))
-        self.logger.info(
-            "RUNTIME_REPLAY_DONE 回放结束 ticks=%d days=%d",
-            ticks,
-            len(self._ended_days),
-        )
-        result = self.write_results()
-        self._set_status("stopped", "completed")
-        return result
 
     def run_live(
         self,

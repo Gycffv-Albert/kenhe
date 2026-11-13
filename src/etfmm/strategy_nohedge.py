@@ -22,7 +22,6 @@ STRATEGY_TIMEZONE = dt.timezone(dt.timedelta(hours=8))
 
 CFG = {
     'etf': '159981.XSHE',
-    'benchmark': '000300.XSHG',
     'fee': 0.0001,
     'etf_tick': 0.001,
     'etf_lot': 100,
@@ -113,27 +112,11 @@ def initialize(context):
     """
     frequency = getattr(getattr(context, 'run_params', None), 'frequency', None)
     if frequency != 'tick':
-        raise ValueError('请选择 Tick 模拟或 Tick 回测')
-    set_benchmark(CFG['benchmark'])
-    set_option('use_real_price', True)
-    set_option('avoid_future_data', True)
+        raise ValueError('请选择 Tick 行情')
     cash = float(context.portfolio.starting_cash)
     set_subportfolios([
         SubPortfolioConfig(cash=cash, type='stock'),
     ])
-    for asset_type in ('stock', 'fund'):
-        set_order_cost(
-            OrderCost(
-                open_tax=0,
-                close_tax=0,
-                open_commission=CFG['fee'],
-                close_commission=CFG['fee'],
-                close_today_commission=CFG['fee'],
-                min_commission=0,
-            ),
-            type=asset_type,
-        )
-    set_slippage(FixedSlippage(0))
 
     g.last_date = None
     g.last_process_at = None

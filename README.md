@@ -1,13 +1,13 @@
 # etfmm — MiniQMT 单腿 ETF 做市运行时
 
-`etfmm` 是一个 JoinQuant 风格的 Tick 事件引擎，加上 MiniQMT（迅投 `xtquant`）行情与委托适配层，用来在本地运行单腿 ETF 做市策略。默认标的为 159981.SZ，策略实现在 `src/etfmm/strategy_nohedge.py`（`CODE_VERSION=159981_NO_HEDGE_QMT_V12_UNCAPPED_EXIT`）。
+`etfmm` 通过 MiniQMT（迅投 `xtquant`）接收行情和管理委托，在本地运行单腿 ETF 做市策略。默认标的为 159981.SZ，策略实现在 `src/etfmm/strategy_nohedge.py`（`CODE_VERSION=159981_NO_HEDGE_QMT_V12_UNCAPPED_EXIT`）。
 
 运行时由四块组成：
 
 | 模块 | 职责 |
 | --- | --- |
 | 事件引擎 `engine.py` | 驱动 Tick、定时任务与交易日边界，向策略提供 `g` / `log` / `order` 等 JoinQuant 兼容全局 |
-| 行情源 `feeds.py` | `QmtFeed` 订阅 MiniQMT 实时 Tick；`ReplayFeed` 回放本地 parquet/csv/jsonl |
+| 行情源 `feeds.py` | `QmtFeed` 订阅 MiniQMT 实时 Tick |
 | 交易适配 `brokers.py` | `PaperBroker` 本地撮合；`XtQuantBroker` 连接券商账户下单撤单 |
 | 策略 `strategy_nohedge.py` | ETF 单腿做市：报价、库存、退出流程、逆向选择保护 |
 
@@ -40,7 +40,7 @@ src/etfmm/
   cli.py                        Typer 子命令
   settings.py                   pydantic 配置模型与合并
   engine.py                     JoinQuant 兼容事件引擎
-  feeds.py                      ReplayFeed / QmtFeed
+  feeds.py                      MiniQMT 实时行情源
   brokers.py                    PaperBroker / XtQuantBroker
   strategy_nohedge.py           单腿 ETF 做市策略
   dashboard.py, web/            本地 PnL 监控台
@@ -67,7 +67,6 @@ uv run pyrefly check
 
 | 命令 | 行情 | 账户 | 说明 |
 | --- | --- | --- | --- |
-| `replay` | 本地 Tick 文件 | 模拟 | 需 `--data-dir`；支持 `.parquet` / `.csv` / `.jsonl` |
 | `qmt-paper` | QMT | 模拟 | 本地模拟账户，使用 `--capital` 作为初始权益 |
 | `qmt-nohedge` | QMT | 模拟 | 单腿做市主入口，无需 PCF |
 | `account-monitor` | QMT | 只读真实账户 | 自动打开监控页，不下单、不撤单 |
@@ -75,7 +74,7 @@ uv run pyrefly check
 | `qmt-live` | QMT | 实盘 | 股票 + 期货委托 |
 | `check` | QMT | — | 检查 xtdata 连接与 ETF Tick 可用性，输出 JSON |
 
-`replay`、`qmt-paper`、`qmt-live` 在构造引擎时会校验 PCF 与合约元数据文件是否存在。仓库未附带 `data/159981_pcf.csv` 与 `data/159981_contract_metadata.csv`，且当前只有 ETF 单腿策略实现，因此**实际可用入口是 `qmt-nohedge`、`qmt-nohedge-live` 与 `check`**；若已备好这两份 CSV，用 `--pcf` / `--metadata` 指向即可。
+`qmt-paper`、`qmt-live` 会校验 PCF 与合约元数据文件。单腿策略使用 `qmt-nohedge` 或 `qmt-nohedge-live`，账户查询使用 `account-monitor`，行情连接检查使用 `check`。
 
 常用选项：
 
@@ -210,7 +209,7 @@ qmt:
 | `runtime` | 初始资金、撮合模式、输出与日志目录、交易日/收盘/硬停止时间、行情停滞阈值 |
 | `qmt` | xtdata 地址与端口、`userdata_mini` 路径、股票与期货账号 |
 | `broker` | 费率、整手、最小变动价位、成交量占比、滑点、委托状态码、期货保证金与合约参数 |
-| `feed` | 回放标的过滤、涨跌停估算倍数、结算价取数时点 |
+| `feed` | QMT 行情缺少涨跌停价时的估算倍数 |
 | `dashboard` | 监控台开关、监听地址与端口、刷新周期、曲线点数、日志条数 |
 | `strategy` | 做市参数：金额上限、报价、库存偏斜、风控、逆向选择、调度时点 |
 
@@ -289,9 +288,7 @@ uv run pyrefly check
 
 ## 已知限制
 
-- 仓库只有 ETF 单腿策略，没有对冲策略实现；`replay`、`qmt-paper`、`qmt-live` 因缺少 PCF/合约元数据文件无法直接启动（见上文命令说明）。
+- 仓库自带 ETF 单腿策略。`qmt-paper` 和 `qmt-live` 使用外部 PCF 及合约元数据文件。
 - 实盘成交明细依赖 `query_stock_trades`，查询失败时退回按委托成交量增量估算，`fills.csv` 可能不完整。
-- 回放模式下涨跌停价由最新价乘 `limit_up_multiplier` / `limit_down_multiplier` 估算，停牌标记恒为 `False`，与真实盘口存在差异。
 - 本地模拟账户不做 T+1 限制，可卖数量始终等于总持仓，与真实账户规则不同。
 - 实盘适配器会处理账户内已有的 159981 委托与持仓，务必使用策略专用账户。
-- 回放只扫描 `--data-dir` 一层目录，文件名需匹配 `feed.replay_symbols`（默认 `159981`）或 `feed.replay_products`。

@@ -140,13 +140,10 @@ class BrokerSettings(_Section):
 
 
 class FeedSettings(_Section):
-    """行情回放、涨跌停估算与结算价配置。"""
+    """QMT 行情缺少涨跌停价时的估算配置。"""
 
     limit_up_multiplier: float = Field(default=1.2, gt=1)
     limit_down_multiplier: float = Field(default=0.8, gt=0, lt=1)
-    settlement_preopen_cutoff: dt.time = dt.time(9, 25)
-    replay_symbols: list[str] = Field(default_factory=lambda: ["159981"])
-    replay_products: list[str] = Field(default_factory=lambda: ["FG", "MA", "TA"])
 
 
 class DashboardSettings(_Section):
@@ -175,7 +172,6 @@ class StrategySettings(_Section):
     model_config = ConfigDict(extra="allow")
 
     etf: str = "159981.XSHE"
-    benchmark: str = "000300.XSHG"
     max_order_notional: float = Field(default=5000.0, gt=0)
     max_inventory_notional: float = Field(default=100_000.0, gt=0)
     max_quote_shares: int = Field(default=30_000, gt=0)

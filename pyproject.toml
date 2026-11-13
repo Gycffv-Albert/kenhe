@@ -1,7 +1,7 @@
 [project]
 name = "etfmm"
 version = "0.3.0"
-description = "面向 MiniQMT 的 JoinQuant 兼容 ETF 做市运行时"
+description = "面向 MiniQMT 的 ETF 做市运行时"
 readme = "README.md"
 requires-python = ">=3.13"
 authors = [{ name = "etfmm" }]
@@ -17,7 +17,6 @@ dependencies = [
     "click>=8.1",
     "numpy>=1.24",
     "pandas>=2.0",
-    "pyarrow>=15.0",
     "pydantic>=2.10",
     "pyyaml>=6.0",
     "typer>=0.16",

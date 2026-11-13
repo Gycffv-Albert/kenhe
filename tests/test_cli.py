@@ -48,7 +48,6 @@ def test_qmt_startup_failure_is_written_to_log(
 @pytest.mark.parametrize(
     "command",
     [
-        "replay",
         "qmt-paper",
         "qmt-nohedge",
         "account-monitor",
@@ -78,6 +77,7 @@ def test_top_level_help_is_chinese() -> None:
     assert "用法：" in result.output
     assert "选项" in result.output
     assert "命令" in result.output
+    assert "replay" not in result.output
     assert "显示帮助并退出。" in result.output
     assert "[选项]" in result.output
     assert "[ARGS]..." not in result.output

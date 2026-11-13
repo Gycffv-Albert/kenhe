@@ -93,18 +93,6 @@ class LimitOrderStyle:
         self.limit_price: float = float(price)
 
 
-class OrderCost:
-    """JoinQuant 订单费用配置容器。"""
-
-    def __init__(self, **kwargs: Any):
-        """保存传入的费用字段。
-
-        Args:
-            **kwargs: JoinQuant 订单费用字段。
-        """
-        self.__dict__.update(kwargs)
-
-
 class SubPortfolioConfig:
     """JoinQuant 子账户初始化配置。"""
 
@@ -117,18 +105,6 @@ class SubPortfolioConfig:
         """
         self.cash: float = float(cash)
         self.type: str = str(type)
-
-
-class FixedSlippage:
-    """固定滑点模型。"""
-
-    def __init__(self, value: float):
-        """初始化固定滑点。
-
-        Args:
-            value: 每次成交使用的固定滑点值。
-        """
-        self.value = value
 
 
 @dataclass
