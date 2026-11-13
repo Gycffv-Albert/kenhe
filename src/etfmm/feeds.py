@@ -176,7 +176,7 @@ class QmtFeed:
         """订阅指定证券的 Tick 行情。
 
         Args:
-            codes: JoinQuant 格式证券代码集合。
+            codes: 内部格式证券代码集合。
         """
         for jq_code in codes:
             qmt_code = jq_to_qmt(jq_code)
@@ -217,7 +217,7 @@ class QmtFeed:
         """取消订阅指定证券行情。
 
         Args:
-            codes: JoinQuant 格式证券代码集合。
+            codes: 内部格式证券代码集合。
         """
         for jq_code in codes:
             qmt_code = jq_to_qmt(jq_code)

@@ -59,9 +59,6 @@ known-first-party = ["etfmm"]
 convention = "google"
 
 [tool.pyrefly]
-# JoinQuant 兼容策略模块依赖运行时注入的 g/log/order 等全局对象，
-# 静态分析看不到这些名称，因此单独排除；其余代码按 strict 预设检查。
 preset = "strict"
 project-includes = ["src/etfmm", "tests"]
-project-excludes = ["src/etfmm/strategy_nohedge.py"]
 python-version = "3.13"

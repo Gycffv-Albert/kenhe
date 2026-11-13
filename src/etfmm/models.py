@@ -1,4 +1,4 @@
-"""JoinQuant 兼容运行时使用的共享数据模型和日志工具。"""
+"""运行时共享数据模型和日志工具。"""
 
 from __future__ import annotations
 
@@ -46,7 +46,7 @@ class TickSnapshot:
 
     @property
     def security(self) -> str:
-        """返回兼容 JoinQuant 的证券代码。"""
+        """返回内部格式的证券代码。"""
         return self.code
 
     @property
@@ -81,7 +81,7 @@ class TickSnapshot:
 
 
 class LimitOrderStyle:
-    """JoinQuant 风格的限价委托参数。"""
+    """限价委托参数。"""
 
     def __init__(self, price: float):
         """初始化限价委托。
@@ -94,7 +94,7 @@ class LimitOrderStyle:
 
 
 class SubPortfolioConfig:
-    """JoinQuant 子账户初始化配置。"""
+    """子账户初始化配置。"""
 
     def __init__(self, cash: float, type: str):
         """初始化子账户配置。
@@ -118,7 +118,7 @@ class Position:
 
 @dataclass
 class JQOrder:
-    """兼容 JoinQuant 接口的订单对象。"""
+    """订单对象。"""
 
     order_id: int
     security: str
@@ -172,7 +172,7 @@ class AccountView(Protocol):
 
 
 class Portfolio:
-    """兼容 JoinQuant 的账户组合代理。"""
+    """账户组合代理。"""
 
     def __init__(self, broker: AccountView, starting_cash: float):
         """绑定底层交易适配器和初始资金。

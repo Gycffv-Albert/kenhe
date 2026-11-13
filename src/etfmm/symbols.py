@@ -1,4 +1,4 @@
-"""JoinQuant 与 QMT 证券代码转换工具。"""
+"""内部代码与 QMT 证券代码转换工具。"""
 
 from __future__ import annotations
 
@@ -17,10 +17,10 @@ QMT_TO_JQ = {value: key for key, value in JQ_TO_QMT.items()}
 
 
 def jq_to_qmt(code: str) -> str:
-    """将 JoinQuant 证券代码转换为 QMT 代码。
+    """将内部证券代码转换为 QMT 代码。
 
     Args:
-        code: JoinQuant 格式的证券代码。
+        code: 内部格式的证券代码。
 
     Returns:
         转换后的 QMT 格式证券代码。
@@ -33,13 +33,13 @@ def jq_to_qmt(code: str) -> str:
 
 
 def qmt_to_jq(code: str) -> str:
-    """将 QMT 证券代码转换为 JoinQuant 代码。
+    """将 QMT 证券代码转换为内部代码。
 
     Args:
         code: QMT 格式的证券代码。
 
     Returns:
-        转换后的 JoinQuant 格式证券代码。
+        转换后的内部格式证券代码。
     """
     value = str(code).strip().upper()
     for suffix, replacement in QMT_TO_JQ.items():

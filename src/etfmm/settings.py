@@ -44,6 +44,8 @@ class RuntimeSettings(_Section):
     # 未显式配置时与 log_dir 相同：结果文件与日志放进同一个目录。
     output_dir: Path | None = None
     log_enabled: bool = True
+    # 实盘 Tick 允许的最大时间滞后；超过即视为过期行情并丢弃。
+    tick_max_lag_seconds: float = Field(default=30.0, gt=0)
     poll_timeout_seconds: float = Field(default=0.2, gt=0)
     feed_stall_seconds: float = Field(default=5.0, gt=0)
     feed_stall_cancel_retry_seconds: float = Field(default=1.0, gt=0)
@@ -135,6 +137,8 @@ class BrokerSettings(_Section):
         default_factory=lambda: {48, 49, 50, 51, 52, 55, 255}
     )
     order_visibility_seconds: float = Field(default=5.0, gt=0)
+    # 单次券商同步接口的有界等待；超时按“结果未知”处理，不重发委托。
+    call_timeout_seconds: float = Field(default=3.0, gt=0)
     position_refresh_seconds: float = Field(default=5.0, gt=0)
     error_log_throttle_seconds: float = Field(default=5.0, gt=0)
 

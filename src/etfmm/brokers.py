@@ -4,7 +4,11 @@ from __future__ import annotations
 
 import contextlib
 import itertools
+import threading
 import time
+from collections.abc import Callable
+from concurrent.futures import Future, ThreadPoolExecutor
+from concurrent.futures import TimeoutError as FuturesTimeoutError
 from pathlib import Path
 from typing import Any, override
 
@@ -23,6 +27,43 @@ from .models import (
 )
 from .settings import BrokerSettings
 from .symbols import is_futures_code, jq_to_qmt, product_of, qmt_to_jq
+
+
+class BrokerBusy(RuntimeError):
+    """在途券商调用已达上限，本次调用未发出。
+
+    与超时不同，结果确定（未提交），调用方可以安全跳过本轮。
+    """
+
+    def __init__(self, label: str, inflight: int) -> None:
+        """记录被拒绝的调用与当前在途数量。
+
+        Args:
+            label: 券商调用名称。
+            inflight: 当前在途调用数量。
+        """
+        super().__init__(f"{label} 在途调用已达上限 {inflight}，本次未发出")
+        self.label = label
+        self.inflight = inflight
+
+
+class BrokerTimeout(RuntimeError):
+    """券商接口在限定时间内未返回。
+
+    xtquant 的同步封装内部无限等待回调，超时只代表“结果未知”，
+    既不能当作失败重发，也不能当作成功继续。
+    """
+
+    def __init__(self, label: str, timeout: float) -> None:
+        """记录超时的调用名与等待上限。
+
+        Args:
+            label: 券商调用名称。
+            timeout: 等待上限秒数。
+        """
+        super().__init__(f"{label} 超过 {timeout:.1f}s 未返回，结果未知")
+        self.label = label
+        self.timeout = timeout
 
 
 class BrokerBase:
@@ -729,6 +770,125 @@ class XtQuantBroker(BrokerBase):
         self._fee_by_code: dict[str, float] = {}
         self._fallback_trade_fills: list[dict[str, Any]] = []
         self._positions_logged = False
+        self._io_pool = ThreadPoolExecutor(
+            max_workers=4,
+            thread_name_prefix="xt-broker",
+        )
+        self._call_timeout = self.settings.call_timeout_seconds
+        # 超时后置位：委托状态未知，必须靠完整查询 + 无未决提交才能恢复信任。
+        self._order_state_unknown = False
+        self._io_lock = threading.Lock()
+        self._inflight: set[Future[Any]] = set()
+        self._pending_submits: set[Future[Any]] = set()
+        self._last_submit_done_at = 0.0
+        self._max_inflight = 8
+
+    def _bounded(
+        self,
+        label: str,
+        call: Callable[..., Any],
+        *args: Any,
+        timeout: float | None = None,
+        submit: bool = False,
+    ) -> Any:
+        """在限定时间内等待券商同步接口返回。
+
+        Args:
+            label: 调用名，用于日志定位。
+            call: 同步接口。
+            *args: 传给接口的位置参数。
+            timeout: 覆盖默认等待上限的秒数。
+            submit: 是否为会改变账户状态的委托类调用。
+
+        Returns:
+            接口返回值。
+
+        Raises:
+            BrokerBusy: 在途调用达到上限，本次未发出。
+            BrokerTimeout: 超过等待上限仍未返回。
+        """
+        limit = self._call_timeout if timeout is None else timeout
+        with self._io_lock:
+            if len(self._inflight) >= self._max_inflight:
+                raise BrokerBusy(label, len(self._inflight))
+        future = self._io_pool.submit(call, *args)
+        with self._io_lock:
+            self._inflight.add(future)
+            if submit:
+                self._pending_submits.add(future)
+
+        def _forget(done: Future[Any]) -> None:
+            with self._io_lock:
+                self._inflight.discard(done)
+
+        def _mark_submit_done(done: Future[Any]) -> None:
+            with self._io_lock:
+                self._last_submit_done_at = time.monotonic()
+
+        future.add_done_callback(_forget)
+        if submit:
+            # 记录提交结束时刻：只有在该时刻之后发起的查询才可能包含这笔委托。
+            future.add_done_callback(_mark_submit_done)
+        try:
+            return future.result(timeout=limit)
+        except FuturesTimeoutError as exc:
+            # 排队中的任务必须撤销，否则超时返回后它仍会执行并真实下单。
+            cancelled = future.cancel()
+            self._order_state_unknown = True
+            if cancelled:
+                self.logger.error(
+                    "QMT_CALL_TIMEOUT_CANCELLED 券商接口超时，排队任务已取消 "
+                    "label=%s timeout=%.1fs；本次未提交。",
+                    label,
+                    limit,
+                )
+            else:
+                self.logger.error(
+                    "QMT_CALL_TIMEOUT 券商接口超时且调用已在执行，无法撤回 "
+                    "label=%s timeout=%.1fs submit=%s；结果未知，禁止重发。",
+                    label,
+                    limit,
+                    submit,
+                )
+            raise BrokerTimeout(label, limit) from exc
+
+    def _resolve_unknown_state(self, query_started: float) -> None:
+        """在委托查询成功后尝试解除下单阻断。
+
+        Args:
+            query_started: 本次查询发起时的 monotonic 时间戳。
+
+        说明:
+            仍在后台等待回调的提交可能尚未出现在这次结果里；即使提交已经
+            结束，只要它是在本次查询发起之后才结束的，结果同样不可信。
+            两种情况都继续保持阻断，等下一次完整查询。
+        """
+        if self._has_unresolved_submits():
+            self.logger.warn(
+                "QMT_ORDER_STATE_STILL_UNKNOWN 委托查询成功但仍有未决提交 "
+                "pending=%d；继续保持下单阻断。",
+                len(self._pending_submits),
+            )
+            return
+        if query_started <= self._last_submit_done_at:
+            self.logger.warn(
+                "QMT_ORDER_STATE_STILL_UNKNOWN 提交在本次查询发起之后才结束，"
+                "查询结果可能不含该委托；继续保持下单阻断。"
+            )
+            return
+        self._order_state_unknown = False
+
+    def _has_unresolved_submits(self) -> bool:
+        """是否存在尚未结束的委托提交。
+
+        Returns:
+            仍有在途提交返回 True。
+        """
+        with self._io_lock:
+            self._pending_submits = {
+                future for future in self._pending_submits if not future.done()
+            }
+            return bool(self._pending_submits)
 
     def _account(self, code: str) -> Any:
         if not is_futures_code(code):
@@ -760,7 +920,7 @@ class XtQuantBroker(BrokerBase):
             return
         self._last_refresh = stamp
         try:
-            stock_asset = self.trader.query_stock_asset(self.stock_account)
+            stock_asset = self._bounded("query_stock_asset", self.trader.query_stock_asset, self.stock_account)
         except Exception as exc:
             stock_asset = None
             if (
@@ -775,7 +935,7 @@ class XtQuantBroker(BrokerBase):
                 self._last_position_error_at = stamp
         try:
             futures_asset = (
-                self.trader.query_stock_asset(self.futures_account)
+                self._bounded("query_stock_asset_futures", self.trader.query_stock_asset, self.futures_account)
                 if self.futures_account is not None
                 else None
             )
@@ -816,7 +976,7 @@ class XtQuantBroker(BrokerBase):
         ] = []
         for account, target in account_targets:
             try:
-                raw_positions = self.trader.query_stock_positions(account)
+                raw_positions = self._bounded("query_stock_positions", self.trader.query_stock_positions, account)
                 if raw_positions is None:
                     raise RuntimeError("QMT 持仓查询返回空对象")
             except Exception as exc:
@@ -872,6 +1032,7 @@ class XtQuantBroker(BrokerBase):
             )
 
     def _refresh_orders(self) -> None:
+        query_started = time.monotonic()
         accounts = [self.stock_account]
         if self.futures_account is not None:
             accounts.append(self.futures_account)
@@ -879,7 +1040,7 @@ class XtQuantBroker(BrokerBase):
         failures: list[str] = []
         for account in accounts:
             try:
-                result = self.trader.query_stock_orders(account)
+                result = self._bounded("query_stock_orders", self.trader.query_stock_orders, account)
                 if result is None:
                     raise RuntimeError("query_stock_orders 返回 None，委托列表未确认")
                 raw_orders.extend(list(result))
@@ -904,6 +1065,7 @@ class XtQuantBroker(BrokerBase):
             self._active_order_ids.update(self._local_open_since)
             raise RuntimeError("QMT 委托查询不完整 | " + " | ".join(failures))
 
+        self._resolve_unknown_state(query_started)
         active_ids: set[int] = set()
         seen_ids: set[int] = set()
         for raw in raw_orders:
@@ -1111,6 +1273,17 @@ class XtQuantBroker(BrokerBase):
     ) -> JQOrder | None:
         if delta == 0:
             return None
+        if self._order_state_unknown or self._has_unresolved_submits():
+            self.logger.error(
+                "QMT_SUBMIT_BLOCKED_UNKNOWN_STATE 委托状态未知，拒绝提交新委托 | "
+                "标的=%s | 方向=%s | 数量=%d | 未决提交=%d | "
+                "处理=等待完整委托查询对账",
+                security,
+                "买入" if delta > 0 else "卖出",
+                abs(int(delta)),
+                len(self._pending_submits),
+            )
+            return None
         self.refresh()
         position_age = time.monotonic() - self._last_positions_success
         if (
@@ -1140,7 +1313,9 @@ class XtQuantBroker(BrokerBase):
         outcome_unknown = False
         for attempt in range(2):
             try:
-                order_id = self.trader.order_stock(
+                order_id = self._bounded(
+                    "order_stock",
+                    self.trader.order_stock,
                     account,
                     qmt_code,
                     order_type,
@@ -1149,7 +1324,17 @@ class XtQuantBroker(BrokerBase):
                     float(limit),
                     "159981_market_making",
                     "159981_mm",
+                    submit=True,
                 )
+            except BrokerBusy:
+                # 结果确定：本次未发出，可以安全跳过本轮。
+                self.logger.error(
+                    "QMT_SUBMIT_BACKPRESSURE 在途调用已满，本次委托未提交 | "
+                    "标的=%s | 数量=%d",
+                    security,
+                    abs(int(delta)),
+                )
+                return None
             except Exception as exc:
                 last_error = exc
                 order_id = None
@@ -1298,7 +1483,9 @@ class XtQuantBroker(BrokerBase):
     @override
     def cancel_order(self, order: JQOrder) -> None:
         """向 QMT 提交撤单请求。"""
-        result = self.trader.cancel_order_stock(
+        result = self._bounded(
+            "cancel_order_stock",
+            self.trader.cancel_order_stock,
             self._account(order.security),
             int(order.order_id),
         )
@@ -1349,7 +1536,9 @@ class XtQuantBroker(BrokerBase):
                 query = getattr(self.trader, "query_stock_trades", None)
                 if query is None:
                     raise RuntimeError("QMT 不支持成交查询")
-                result = query(account)
+                result = self._bounded(
+                    "query_stock_trades", query, account
+                )
                 if result is None:
                     raise RuntimeError("QMT 成交查询返回空对象")
             except Exception as exc:
@@ -1422,6 +1611,32 @@ class XtQuantBroker(BrokerBase):
 
     @override
     def close(self) -> None:
-        """停止 QMT 交易线程。"""
-        with contextlib.suppress(Exception):
-            self.trader.stop()
+        """停止 QMT 交易线程，取消排队任务并标记无法撤回的调用。"""
+        try:
+            with contextlib.suppress(Exception):
+                self.trader.stop()
+            with self._io_lock:
+                inflight = list(self._inflight)
+            cancelled = sum(1 for future in inflight if future.cancel())
+            still_running = [
+                future
+                for future in inflight
+                if not future.cancelled() and not future.done()
+            ]
+            if cancelled:
+                self.logger.warn(
+                    "QMT_CLOSE_CANCELLED 关闭时取消 %d 个尚未开始的券商调用；"
+                    "这些调用未提交。",
+                    cancelled,
+                )
+            if still_running:
+                # 已经开始执行的调用无法撤回，结果只能靠事后对账。
+                self._order_state_unknown = True
+                self.logger.error(
+                    "QMT_CLOSE_INFLIGHT_UNKNOWN 关闭时仍有 %d 个券商调用在执行，"
+                    "无法撤回；委托结果未知，需核对当日委托。",
+                    len(still_running),
+                )
+        finally:
+            # 卡在 xtquant 内部的线程不能等待，否则 close 会一起挂住。
+            self._io_pool.shutdown(wait=False, cancel_futures=True)

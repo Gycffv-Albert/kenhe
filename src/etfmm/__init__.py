@@ -1,4 +1,4 @@
-"""etfmm：JoinQuant 兼容的 ETF 做市策略 MiniQMT 运行时适配层。"""
+"""etfmm：ETF 做市策略 MiniQMT 运行时适配层。"""
 
 from importlib.metadata import version
 

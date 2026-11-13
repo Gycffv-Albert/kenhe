@@ -39,7 +39,7 @@ ConfigOption = Annotated[
 ]
 StrategyOption = Annotated[
     Path | None,
-    typer.Option("--strategy", metavar="路径", help="JoinQuant 兼容策略模块路径。"),
+    typer.Option("--strategy", metavar="路径", help="策略模块路径。"),
 ]
 MetadataOption = Annotated[
     Path | None,

@@ -31,6 +31,9 @@ from .settings import Settings
 
 # 周期性输出 INFO 心跳，便于发现行情静默或事件循环卡死。
 HEARTBEAT_SECONDS = 60.0
+# 定时回调失败后的重试上限与间隔；超过上限仍失败则明确告警并放弃当日任务。
+CALLBACK_MAX_ATTEMPTS = 3
+CALLBACK_RETRY_SECONDS = 5.0
 
 
 def _number(value: Any, default: float = 0.0) -> float:
@@ -68,15 +71,17 @@ def load_strategy_module(
     if spec is None or spec.loader is None:
         raise RuntimeError(f"无法加载策略文件：{path}")
     module = importlib.util.module_from_spec(spec)
-    # 策略模块会在导入期间把这些参数合并到模块级 CFG。
-    module.__dict__["STRATEGY_PARAMS"] = dict(params or {})
     sys.modules[spec.name] = module
     spec.loader.exec_module(module)
+    configure = getattr(module, "configure", None)
+    if configure is None:
+        raise RuntimeError(f"策略文件缺少 configure()：{path}")
+    configure(dict(params or {}))
     return module
 
 
 class RuntimeEngine:
-    """在行情源和交易适配器之上执行 JoinQuant 兼容策略。"""
+    """在行情源和交易适配器之上执行策略。"""
 
     def __init__(
         self,
@@ -116,7 +121,7 @@ class RuntimeEngine:
         self.feed = feed
         self.live = bool(live)
         self.monitor_only = bool(monitor_only)
-        self.strategy = load_strategy_module(
+        self.strategy_module = load_strategy_module(
             runtime.strategy_module,
             settings.strategy_params(),
         )
@@ -148,6 +153,9 @@ class RuntimeEngine:
         self._tick_count = 0
         self._last_heartbeat_at: pd.Timestamp | None = None
         self._callback_logged: set[tuple[str, str]] = set()
+        self._callback_failures: dict[tuple[str, dt.time], int] = {}
+        self._callback_retry_after: dict[tuple[str, dt.time], float] = {}
+        self._last_tick_dt: pd.Timestamp | None = None
         self.records: list[dict[str, Any]] = []
         self.started_at = dt.datetime.now().astimezone()
         self.run_start_equity: float | None = None
@@ -166,7 +174,7 @@ class RuntimeEngine:
             subportfolios=[],
         )
         self.context.portfolio = Portfolio(self.broker, runtime.starting_cash)
-        self._bind_strategy_globals()
+        self._build_strategy()
         self._log_runtime_start()
         self._publish_dashboard(force=True)
 
@@ -176,7 +184,7 @@ class RuntimeEngine:
             "execution_mode=%s output_dir=%s log_file=%s",
             "qmt_live" if self.live else "paper",
             Path(self.settings.runtime.strategy_module).name,
-            getattr(self.strategy, "CODE_VERSION", "-"),
+            getattr(self.strategy_module, "CODE_VERSION", "-"),
             self.settings.runtime.starting_cash,
             "live" if self.live else self.settings.runtime.execution_mode.value,
             self.settings.runtime.output_dir,
@@ -257,8 +265,8 @@ class RuntimeEngine:
     def _build_dashboard_snapshot(self) -> dict[str, Any]:
         settings = self.settings
         dashboard = settings.dashboard
-        strategy_g = getattr(self.strategy, "g", None)
-        strategy_cfg = getattr(self.strategy, "CFG", {}) or {}
+        strategy_g = getattr(self.strategy, "state", None)
+        strategy_cfg = getattr(self.strategy_module, "CFG", {}) or {}
         code = str(strategy_cfg.get("etf") or settings.strategy.etf)
         starting_cash = _number(settings.runtime.starting_cash, 1.0)
         equity = _number(getattr(self.broker, "total_value", 0.0), starting_cash)
@@ -430,7 +438,7 @@ class RuntimeEngine:
                 "qmt_live" if self.live else settings.runtime.execution_mode.value
             ),
             "mode": "live" if self.live else "paper",
-            "strategy_version": getattr(self.strategy, "CODE_VERSION", "-"),
+            "strategy_version": getattr(self.strategy_module, "CODE_VERSION", "-"),
             "started_at": self.started_at.isoformat(),
             "finished_at": (
                 self.finished_at.isoformat() if self.finished_at is not None else None
@@ -542,31 +550,26 @@ class RuntimeEngine:
         self.broker.refresh(self.now)
         return self.now
 
-    def _bind_strategy_globals(self) -> None:
-        """向策略模块注入 JoinQuant 兼容全局对象。"""
-        injected: dict[str, Any] = {
-            "g": SimpleNamespace(),
-            "log": self.logger,
-            "set_subportfolios": self._set_subportfolios,
-            "SubPortfolioConfig": SubPortfolioConfig,
-            "LimitOrderStyle": LimitOrderStyle,
-            "run_daily": self.run_daily,
-            "subscribe": self.subscribe,
-            "read_file": self.read_file,
-            "get_extras": self.get_extras,
-            "get_security_info": self.feed.instrument_info,
-            "get_current_tick": self.get_current_tick,
-            "get_current_data": self.get_current_data,
-            "get_open_orders": self.get_open_orders,
-            "get_orders": self.get_orders,
-            "get_trades": self.get_trades,
-            "cancel_order": self.cancel_order,
-            "order": self.order,
-            "order_target": self.order_target,
-            "record": self.record,
-        }
-        for name, value in injected.items():
-            setattr(self.strategy, name, value)
+    def _build_strategy(self) -> None:
+        """用显式网关构造策略实例，不做模块级全局注入。"""
+        gateway = SimpleNamespace(
+            log=self.logger,
+            order=self.order,
+            cancel_order=self.cancel_order,
+            run_daily=self.run_daily,
+            subscribe=self.subscribe,
+            get_open_orders=self.get_open_orders,
+            get_orders=self.get_orders,
+            get_trades=self.get_trades,
+            record=self.record,
+            set_subportfolios=self._set_subportfolios,
+        )
+        strategy_class = getattr(self.strategy_module, "NoHedgeStrategy", None)
+        if strategy_class is None:
+            raise RuntimeError(
+                f"策略文件缺少 NoHedgeStrategy 类：{self.settings.runtime.strategy_module}"
+            )
+        self.strategy = strategy_class(self.context, gateway)
 
     def _set_subportfolios(self, configs: list[SubPortfolioConfig]) -> None:
         self.broker.set_subportfolios(configs)
@@ -663,7 +666,7 @@ class RuntimeEngine:
         return self.feed.latest.get(str(code))
 
     def get_current_data(self) -> dict[str, SimpleNamespace]:
-        """返回兼容 JoinQuant 的最新行情映射。"""
+        """返回最新行情映射。"""
         return {
             code: SimpleNamespace(
                 last_price=tick.current,
@@ -811,7 +814,7 @@ class RuntimeEngine:
             float(self.broker.total_value),
             float(self.broker.available_cash),
         )
-        self.strategy.before_trading_start(self.context)
+        self.strategy.before_trading_start()
 
     def _run_due_callbacks(self, now: pd.Timestamp) -> None:
         original = now
@@ -822,7 +825,8 @@ class RuntimeEngine:
             key = (now.strftime("%Y%m%d"), scheduled_time)
             if scheduled_time > now.time() or key in self._scheduled_done:
                 continue
-            self._scheduled_done.add(key)
+            if time.monotonic() < self._callback_retry_after.get(key, 0.0):
+                continue
             callback_time = pd.Timestamp.combine(now.date(), scheduled_time)
             lag = max(0.0, (now - callback_time).total_seconds())
             name = getattr(callback, "__name__", type(callback).__name__)
@@ -839,11 +843,44 @@ class RuntimeEngine:
                         scheduled_time.strftime("%H:%M"),
                         lag,
                     )
-                callback(self.context)
+                callback()
             except Exception as exc:
-                exc.add_note(f"定时回调={name} 计划时间={callback_time}")
+                attempts = self._callback_failures.get(key, 0) + 1
+                self._callback_failures[key] = attempts
+                exc.add_note(
+                    f"定时回调={name} 计划时间={callback_time} 第{attempts}次失败"
+                )
+                if attempts >= CALLBACK_MAX_ATTEMPTS:
+                    # 放弃本日该任务必须显式告警：跳过 14:45 清仓回调
+                    # 会直接留下持仓，不能静默跳过。
+                    self._scheduled_done.add(key)
+                    self._callback_retry_after.pop(key, None)
+                    self.logger.error(
+                        "RUNTIME_CALLBACK_ABANDONED 定时回调连续失败已放弃 "
+                        "name=%s schedule=%s attempts=%d；请人工核对持仓与委托。",
+                        name,
+                        scheduled_time.strftime("%H:%M"),
+                        attempts,
+                    )
+                else:
+                    self._callback_retry_after[key] = (
+                        time.monotonic() + CALLBACK_RETRY_SECONDS
+                    )
+                    self.logger.error(
+                        "RUNTIME_CALLBACK_RETRY 定时回调失败，%.0fs 后重试 "
+                        "name=%s schedule=%s attempts=%d",
+                        CALLBACK_RETRY_SECONDS,
+                        name,
+                        scheduled_time.strftime("%H:%M"),
+                        attempts,
+                    )
                 raise
-            self._set_now(original)
+            else:
+                self._scheduled_done.add(key)
+                self._callback_failures.pop(key, None)
+                self._callback_retry_after.pop(key, None)
+            finally:
+                self._set_now(original)
         if caught_up:
             self.logger.warn(
                 "RUNTIME_CALLBACK_CATCHUP 补跑错过的回调 date=%s count=%d；"
@@ -852,7 +889,62 @@ class RuntimeEngine:
                 caught_up,
             )
 
+    def _accept_tick(self, tick: TickSnapshot) -> bool:
+        """判断 Tick 是否可进入处理流程。
+
+        过期或倒序的 Tick 会把交易日状态与风控状态拉回旧时间：断线补发、
+        盘前昨日快照、行情积压都会触发。这里在入口直接丢弃，不依赖
+        ``_day_start`` 的日期检查。
+
+        Args:
+            tick: 待处理的 Tick。
+
+        Returns:
+            可处理返回 True，丢弃返回 False。
+        """
+        tick_day = tick.dt.date()
+        if self.current_day is not None and tick_day < self.current_day:
+            self.logger.warn(
+                "STALE_TICK_DISCARDED 丢弃过期交易日 Tick code=%s tick_time=%s "
+                "current_day=%s",
+                tick.code,
+                tick.dt,
+                self.current_day,
+            )
+            return False
+        if self._last_tick_dt is not None and tick.dt < self._last_tick_dt:
+            self.logger.warn(
+                "OUT_OF_ORDER_TICK_DISCARDED 丢弃倒序 Tick code=%s tick_time=%s "
+                "last_tick=%s",
+                tick.code,
+                tick.dt,
+                self._last_tick_dt,
+            )
+            return False
+        if self.live:
+            wall = (
+                pd.Timestamp.now(tz=tick.dt.tzinfo)
+                if tick.dt.tzinfo is not None
+                else pd.Timestamp.now()
+            )
+            lag = (wall - tick.dt).total_seconds()
+            limit = self.settings.runtime.tick_max_lag_seconds
+            if lag > limit:
+                self.logger.warn(
+                    "STALE_TICK_LAG_DISCARDED 丢弃滞后 Tick code=%s tick_time=%s "
+                    "lag=%.1fs max=%.1fs",
+                    tick.code,
+                    tick.dt,
+                    lag,
+                    limit,
+                )
+                return False
+        self._last_tick_dt = tick.dt
+        return True
+
     def _process_tick(self, tick: TickSnapshot) -> None:
+        if not self._accept_tick(tick):
+            return
         if self._feed_stalled:
             self.logger.warn(
                 "FEED_WATCHDOG_RECOVERED 行情已恢复 code=%s tick=%s",
@@ -868,7 +960,7 @@ class RuntimeEngine:
         self.broker.on_tick(tick)
         self.broker.refresh(tick.dt)
         self._run_due_callbacks(tick.dt)
-        self.strategy.handle_tick(self.context, tick)
+        self.strategy.handle_tick(tick)
         self._maybe_log_heartbeat(tick)
 
     def _maybe_log_heartbeat(self, tick: TickSnapshot) -> None:
@@ -944,7 +1036,7 @@ class RuntimeEngine:
                 "FEED_WATCHDOG_ORDER_QUERY_FAILED 看门狗查询委托失败 error=%s",
                 exc,
             )
-        strategy_g = getattr(self.strategy, "g", None)
+        strategy_g = getattr(self.strategy, "state", None)
         if strategy_g is not None:
             strategy_g.runtime_feed_stalled = True
 
@@ -958,7 +1050,7 @@ class RuntimeEngine:
         )
         self._set_now(close_time)
         self._run_due_callbacks(close_time)
-        self.strategy.after_trading_end(self.context)
+        self.strategy.after_trading_end()
         self.logger.info(
             "RUNTIME_DAY_END 交易日结束 date=%s equity=%.2f fills=%d",
             day,
@@ -989,7 +1081,7 @@ class RuntimeEngine:
             "RUNTIME_ACCOUNT_MONITOR_START 实盘账户只读监控开始 account=%s",
             self.settings.qmt.stock_account,
         )
-        self.strategy.initialize(self.context)
+        self.strategy.initialize()
         now = pd.Timestamp.now()
         self._day_start(now.date())
         self._set_now(now)
@@ -999,8 +1091,8 @@ class RuntimeEngine:
         last_order_refresh = 0.0
         last_trade_refresh = 0.0
         stop_reason = "monitor_stopped"
-        strategy_g = self.strategy.g
-        code = str(getattr(self.strategy, "CFG", {}).get("etf", ""))
+        strategy_g = self.strategy.state
+        code = str(getattr(self.strategy_module, "CFG", {}).get("etf", ""))
 
         try:
             while True:
@@ -1099,7 +1191,7 @@ class RuntimeEngine:
             stop_at or "-",
             max_seconds if max_seconds is not None else "-",
         )
-        self.strategy.initialize(self.context)
+        self.strategy.initialize()
         self._publish_dashboard(force=True)
         started = pd.Timestamp.now()
         self._last_tick_monotonic = time.monotonic()
@@ -1215,7 +1307,7 @@ class RuntimeEngine:
             if self.live
             else self.settings.runtime.execution_mode.value,
             "strategy_version": getattr(
-                self.strategy,
+                self.strategy_module,
                 "CODE_VERSION",
                 "159981_MODEL_V3_EXECUTION_MICROSTRUCTURE_R3",
             ),

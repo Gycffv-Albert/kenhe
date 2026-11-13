@@ -8,6 +8,9 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import cast, override
 
+import pandas as pd
+import pytest
+
 from etfmm.engine import RuntimeEngine
 from etfmm.feeds import QmtFeed
 from etfmm.models import JQOrder, LimitOrderStyle, RuntimeLogger, TickSnapshot
@@ -156,3 +159,89 @@ def test_runtime_log_identifies_failed_stage_and_source(tmp_path: Path) -> None:
     assert "处理=主循环继续" in failure
     assert "Traceback (most recent call last):" in log_text
     assert "RUNTIME_LIVE_STOP" in log_text
+
+
+def _make_engine(tmp_path: Path) -> RuntimeEngine:
+    """构造一个不连行情、不写日志的引擎，供异常路径测试使用。"""
+    strategy = Path("src/etfmm/strategy_nohedge.py").resolve()
+    settings = Settings.load(
+        overrides={
+            "runtime": {
+                "output_dir": str(tmp_path),
+                "log_dir": str(tmp_path),
+                "strategy_module": str(strategy),
+                "log_enabled": False,
+            },
+            "dashboard": {"enabled": False},
+        }
+    )
+    return RuntimeEngine(
+        settings,
+        cast(QmtFeed, StubFeed()),
+        require_pcf=False,
+        require_metadata=False,
+    )
+
+
+def test_scheduled_callback_retries_after_failure(tmp_path: Path) -> None:
+    """定时回调失败后必须保留重试，不能先标记完成导致永久跳过。"""
+    engine = _make_engine(tmp_path)
+    calls: list[int] = []
+
+    def flaky() -> None:
+        calls.append(len(calls) + 1)
+        if len(calls) == 1:
+            raise RuntimeError("账户刷新失败")
+
+    try:
+        engine.run_daily(flaky, time="14:45")
+        now = pd.Timestamp("2026-11-13 14:46:00")
+        with pytest.raises(RuntimeError):
+            engine._run_due_callbacks(now)
+
+        assert calls == [1]
+        assert engine._scheduled_done == set()
+        # 退避窗口内不重试，避免每个 Tick 反复失败刷日志。
+        engine._run_due_callbacks(now)
+        assert calls == [1]
+        # 回调失败后运行时时间必须恢复，不能停在 14:45。
+        assert engine.now == now
+        # 退避结束后重试并成功。
+        engine._callback_retry_after.clear()
+        engine._run_due_callbacks(now)
+        assert calls == [1, 2]
+        assert engine._scheduled_done
+        # 成功后不再重复执行。
+        engine._run_due_callbacks(now)
+        assert calls == [1, 2]
+    finally:
+        engine.close()
+
+
+def test_stale_tick_is_discarded_without_rewinding_day(tmp_path: Path) -> None:
+    """昨日 Tick 不得把交易日和风控状态拉回旧时间。"""
+    engine = _make_engine(tmp_path)
+    try:
+        engine.strategy.initialize()
+        engine._day_start(dt.date(2026, 11, 13))
+        engine.strategy.state.day_stop = True
+        stale = TickSnapshot(
+            code="159981.XSHE",
+            dt=pd.Timestamp("2026-11-12 14:00:00"),
+            current=1.0,
+            b1_p=0.999,
+            a1_p=1.001,
+            b1_v=100.0,
+            a1_v=100.0,
+            high_limit=1.2,
+            low_limit=0.8,
+        )
+
+        assert engine._accept_tick(stale) is False
+        engine._process_tick(stale)
+
+        assert engine.current_day == dt.date(2026, 11, 13)
+        assert engine.strategy.state.day_stop is True
+    finally:
+        engine.close()
+
