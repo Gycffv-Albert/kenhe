@@ -49,6 +49,8 @@ class RuntimeSettings(_Section):
     poll_timeout_seconds: float = Field(default=0.2, gt=0)
     # ETF 快照周期 3 秒，留出漏一个快照的余量；过紧会把正常抖动当成断线。
     feed_stall_seconds: float = Field(default=10.0, gt=0)
+    # 超阈只暂停报价并报警；持续停滞达到该秒数才撤销全部委托。
+    feed_stall_cancel_after_seconds: float = Field(default=20.0, gt=0)
     feed_stall_cancel_retry_seconds: float = Field(default=1.0, gt=0)
     stop_at: dt.time = dt.time(15, 30)
     day_start: dt.time = dt.time(9, 0)

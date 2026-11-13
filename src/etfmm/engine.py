@@ -149,6 +149,8 @@ class RuntimeEngine:
         self._ended_days: set[str] = set()
         self._last_tick_monotonic: float | None = None
         self._feed_stalled = False
+        # 本轮停滞首次越阈的 monotonic 时刻；恢复或跨时段时清空。
+        self._feed_stall_since: float | None = None
         self._last_stall_cancel_attempt: float | None = None
         self._tick_count = 0
         self._last_heartbeat_at: pd.Timestamp | None = None
@@ -946,12 +948,20 @@ class RuntimeEngine:
         if not self._accept_tick(tick):
             return
         if self._feed_stalled:
+            stalled_for = (
+                time.monotonic() - self._feed_stall_since
+                if self._feed_stall_since is not None
+                else 0.0
+            )
             self.logger.warn(
-                "FEED_WATCHDOG_RECOVERED 行情已恢复 code=%s tick=%s",
+                "FEED_WATCHDOG_RECOVERED 行情已恢复 code=%s tick=%s 停滞时长=%.1fs；"
+                "解除报价暂停。",
                 tick.code,
                 tick.dt,
+                stalled_for,
             )
             self._feed_stalled = False
+            self._feed_stall_since = None
             self._last_stall_cancel_attempt = None
         self._last_tick_monotonic = time.monotonic()
         self._day_start(tick.dt.date())
@@ -996,30 +1006,35 @@ class RuntimeEngine:
             return
         if not self.settings.runtime.in_session(now.time()):
             self._last_tick_monotonic = time.monotonic()
+            self._feed_stall_since = None
             return
         if self._last_tick_monotonic is None:
             self._last_tick_monotonic = time.monotonic()
             return
-        gap = time.monotonic() - self._last_tick_monotonic
+        check_at = time.monotonic()
+        gap = check_at - self._last_tick_monotonic
         if gap < self.settings.runtime.feed_stall_seconds:
             return
+        # 第一级：首次越阈即暂停报价并报警，但不撤单。
+        # ETF 快照稀疏造成的短抖动只应让策略停手观察，不该动正常挂单。
         if not self._feed_stalled:
             self._feed_stalled = True
-            self.logger.error(
-                "FEED_WATCHDOG_STALL 行情停滞 gap=%.1fs；正在撤销全部未完成委托"
-                "并暂停新增风险",
-                gap,
-            )
-        attempt_at = time.monotonic()
-        last_attempt = getattr(
-            self,
-            "_last_stall_cancel_attempt",
-            None,
-        )
-        retry_seconds = self.settings.runtime.feed_stall_cancel_retry_seconds
-        if last_attempt is not None and attempt_at - last_attempt < retry_seconds:
+            self._feed_stall_since = check_at
+            self._pause_for_feed_stall()
+            self._raise_feed_stall_alert(gap, now)
             return
-        self._last_stall_cancel_attempt = attempt_at
+        if self._feed_stall_since is None:
+            self._feed_stall_since = check_at
+            return
+        # 第二级：持续停滞达到阈值，才认定真的断线并撤销全部委托。
+        sustained = check_at - self._feed_stall_since
+        if sustained < self.settings.runtime.feed_stall_cancel_after_seconds:
+            return
+        last_attempt = self._last_stall_cancel_attempt
+        retry_seconds = self.settings.runtime.feed_stall_cancel_retry_seconds
+        if last_attempt is not None and check_at - last_attempt < retry_seconds:
+            return
+        self._last_stall_cancel_attempt = check_at
         try:
             for order in list(self.broker.get_open_orders()):
                 try:
@@ -1038,7 +1053,53 @@ class RuntimeEngine:
             )
         strategy_g = getattr(self.strategy, "state", None)
         if strategy_g is not None:
+            # 已撤销委托：行情恢复后需要先确认无残留挂单再恢复报价。
+            strategy_g.feed_stall_cancelled = True
+
+    def _pause_for_feed_stall(self) -> None:
+        """暂停策略报价，但保留行情处理与风险退出逻辑。"""
+        strategy_g = getattr(self.strategy, "state", None)
+        if strategy_g is not None:
             strategy_g.runtime_feed_stalled = True
+            strategy_g.feed_quote_paused = True
+
+    def _raise_feed_stall_alert(self, gap: float, now: pd.Timestamp) -> None:
+        """输出停滞告警，要求人工接管确认行情与委托状态。
+
+        Args:
+            gap: 距上一笔合格 Tick 的真实间隔秒数。
+            now: 告警时刻。
+        """
+        threshold = self.settings.runtime.feed_stall_seconds
+        cancel_after = self.settings.runtime.feed_stall_cancel_after_seconds
+        self.logger.error(
+            "FEED_STALL_MANUAL_TAKEOVER 行情停滞 gap=%.1fs 已超过阈值 %.1fs；"
+            "已暂停报价，未撤单。请人工确认行情连接与账户委托。"
+            "若持续 %.0fs 将自动撤销全部委托。",
+            gap,
+            threshold,
+            cancel_after,
+        )
+        line = (
+            f"[{now.strftime('%Y-%m-%d %H:%M:%S')}] FEED_STALL gap={gap:.1f}s "
+            f"threshold={threshold:.1f}s cancel_after={cancel_after:.0f}s "
+            f"action=PAUSE_QUOTE_NO_CANCEL takeover=MANUAL\n"
+        )
+        for target in (self.settings.runtime.log_dir, self.settings.runtime.output_dir):
+            if target is None:
+                continue
+            try:
+                target.mkdir(parents=True, exist_ok=True)
+                with (target / "feed_alert.log").open("a", encoding="utf-8") as handle:
+                    handle.write(line)
+            except OSError:
+                continue
+        try:
+            import winsound
+
+            winsound.MessageBeep(winsound.MB_ICONHAND)
+        except Exception:
+            pass
 
     def _finish_day(self, day: str) -> None:
         if day in self._ended_days:

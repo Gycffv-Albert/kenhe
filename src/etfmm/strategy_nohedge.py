@@ -371,6 +371,8 @@ class StrategyState(SimpleNamespace):
     watchdog_last_cancel_at: Any
     seen_codes: set[str]
     runtime_feed_stalled: bool
+    feed_quote_paused: bool
+    feed_stall_cancelled: bool
     quote_session: str | None
     order_query_unknown: bool
     mid_history: list[Any]
@@ -474,6 +476,8 @@ class NoHedgeStrategy:
         self.state.exit_blocked_since = None
         self.state.exit_last_alert_at = None
         self.state.runtime_feed_stalled = False
+        self.state.feed_quote_paused = False
+        self.state.feed_stall_cancelled = False
         self.state.last_open_orders = []
         self.state.known_orders = {}
         self.state.order_query_failures = 0
@@ -617,6 +621,8 @@ class NoHedgeStrategy:
         self.state.exit_blocked_since = None
         self.state.exit_last_alert_at = None
         self.state.runtime_feed_stalled = False
+        self.state.feed_quote_paused = False
+        self.state.feed_stall_cancelled = False
         self.state.last_open_orders = []
         self.state.known_orders = {}
         self.state.order_query_failures = 0
@@ -1448,6 +1454,20 @@ class NoHedgeStrategy:
         side_key = 'buy' if buy else 'sell'
         now = _clock(self.ctx)
         stamp = now.strftime('%H:%M:%S')
+        if getattr(self.state, 'feed_quote_paused', False):
+            # 行情停滞只暂停新增报价：既不报新单，也不撤已有挂单。
+            # 委托是否撤销由引擎在持续停滞达到阈值后统一决定。
+            self._decision_log(
+                ('quote_paused', side_key),
+                'feed_stall',
+                '%s ETF_QUOTE_PAUSED 行情停滞，暂停报价 side=%s；'
+                '不撤单、不新增委托，等待行情恢复或人工接管。',
+                stamp,
+                side,
+                level='warn',
+                repeat_seconds=CFG['decision_log_interval_seconds'],
+            )
+            return
         if active_orders is None:
             active_orders, query_ok = self._open_orders_snapshot()
         else:
@@ -2772,20 +2792,30 @@ class NoHedgeStrategy:
         recovered_from_feed_stall = getattr(self.state, 'runtime_feed_stalled', False)
         if recovered_from_feed_stall:
             self.state.runtime_feed_stalled = False
+            self.state.feed_quote_paused = False
             self.state.watchdog_last_cancel_at = None
-            if self.state.forced_exit:
-                self.log.warn(
-                    '%s FEED_RECOVERED 行情已恢复；继续执行清仓。',
-                    now.strftime('%H:%M:%S'),
-                )
-                self._liquidate()
-            else:
-                self._cancel_all(etf_only=True)
-                self.log.warn(
-                    '%s FEED_RECOVERED 行情已恢复；预热 Tick 不提交报价。',
-                    now.strftime('%H:%M:%S'),
-                )
-            return
+            if self.state.feed_stall_cancelled:
+                # 持续停滞期间引擎已撤销全部委托，恢复后先确认无残留。
+                self.state.feed_stall_cancelled = False
+                if self.state.forced_exit:
+                    self.log.warn(
+                        '%s FEED_RECOVERED 行情已恢复；继续执行清仓。',
+                        now.strftime('%H:%M:%S'),
+                    )
+                    self._liquidate()
+                else:
+                    self._cancel_all(etf_only=True)
+                    self.log.warn(
+                        '%s FEED_RECOVERED 行情已恢复；已撤销委托，'
+                        '预热 Tick 不提交报价。',
+                        now.strftime('%H:%M:%S'),
+                    )
+                return
+            self.log.warn(
+                '%s FEED_RESUME 行情恢复且未触发撤单；解除报价暂停，'
+                '已有委托保持原状。',
+                now.strftime('%H:%M:%S'),
+            )
         if code not in self.state.seen_codes:
             self.state.seen_codes.add(code)
             self.log.info(

@@ -410,3 +410,96 @@ def test_cancel_stuck_limit_stops_quoting(tmp_path: Path) -> None:
         assert 900 not in strategy.state.stuck_orders
     finally:
         engine.close()
+
+
+def _stall_engine(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> RuntimeEngine:
+    """构造一个处于交易时段、可注入单调时钟的实盘引擎。"""
+    engine = _make_engine(tmp_path)
+    engine.live = True
+    engine.strategy.initialize()
+    engine._last_tick_monotonic = 1000.0
+    clock = [1011.0]
+    monkeypatch.setattr("etfmm.engine.time.monotonic", lambda: clock[0])
+    engine._stall_clock = clock  # type: ignore[attr-defined]
+    return engine
+
+
+def test_feed_stall_pauses_quote_without_cancelling(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """越阈一次只暂停报价并告警，不得撤销已有委托。"""
+    engine = _stall_engine(tmp_path, monkeypatch)
+    cancelled: list[int] = []
+    orders = [
+        cast(JQOrder, SimpleNamespace(order_id=1, security="159981.XSHE")),
+    ]
+    engine.broker.get_open_orders = lambda: list(orders)  # type: ignore[method-assign]
+    engine.broker.cancel_order = lambda order: cancelled.append(order.order_id)  # type: ignore[method-assign]
+    try:
+        engine._check_feed_watchdog(pd.Timestamp("2026-11-13 10:30:00"))
+
+        assert engine._feed_stalled is True
+        assert engine._feed_stall_since == 1011.0
+        assert engine.strategy.state.runtime_feed_stalled is True
+        assert engine.strategy.state.feed_quote_paused is True
+        assert engine.strategy.state.feed_stall_cancelled is False
+        assert cancelled == []
+        alert = tmp_path / "feed_alert.log"
+        assert alert.exists()
+        assert "takeover=MANUAL" in alert.read_text(encoding="utf-8")
+    finally:
+        engine.close()
+
+
+def test_feed_stall_cancels_only_after_sustained_threshold(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """持续停滞达到阈值才撤单，未到阈值前保持不动。"""
+    engine = _stall_engine(tmp_path, monkeypatch)
+    cancelled: list[int] = []
+    orders = [
+        cast(JQOrder, SimpleNamespace(order_id=7, security="159981.XSHE")),
+    ]
+    engine.broker.get_open_orders = lambda: list(orders)  # type: ignore[method-assign]
+    engine.broker.cancel_order = lambda order: cancelled.append(order.order_id)  # type: ignore[method-assign]
+    clock = engine._stall_clock  # type: ignore[attr-defined]
+    now = pd.Timestamp("2026-11-13 10:30:00")
+    try:
+        engine._check_feed_watchdog(now)
+        assert cancelled == []
+
+        clock[0] = 1025.0  # 持续 14s，未达 20s
+        engine._check_feed_watchdog(now)
+        assert cancelled == []
+        assert engine.strategy.state.feed_stall_cancelled is False
+
+        clock[0] = 1032.0  # 持续 21s
+        engine._check_feed_watchdog(now)
+        assert cancelled == [7]
+        assert engine.strategy.state.feed_stall_cancelled is True
+
+        clock[0] = 1034.0  # 撤单重试间隔 1s 已过，继续重试
+        engine._check_feed_watchdog(now)
+        assert cancelled == [7, 7]
+    finally:
+        engine.close()
+
+
+def test_quote_side_is_skipped_while_feed_paused(tmp_path: Path) -> None:
+    """暂停期间既不提交新报价，也不触发撤单。"""
+    engine = _make_engine(tmp_path)
+    strategy = engine.strategy
+    try:
+        strategy.initialize()
+        submitted: list[int] = []
+        cancelled: list[int] = []
+        strategy.state.feed_quote_paused = True
+        strategy.order = lambda *args, **kwargs: submitted.append(1)  # type: ignore[method-assign]
+        strategy.cancel_order = lambda order: cancelled.append(1)  # type: ignore[method-assign]
+
+        strategy._quote_side(True, 1.79, 100, active_orders=[])
+
+        assert submitted == []
+        assert cancelled == []
+    finally:
+        engine.close()
