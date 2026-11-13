@@ -47,7 +47,8 @@ class RuntimeSettings(_Section):
     # 实盘 Tick 允许的最大时间滞后；超过即视为过期行情并丢弃。
     tick_max_lag_seconds: float = Field(default=30.0, gt=0)
     poll_timeout_seconds: float = Field(default=0.2, gt=0)
-    feed_stall_seconds: float = Field(default=5.0, gt=0)
+    # ETF 快照周期 3 秒，留出漏一个快照的余量；过紧会把正常抖动当成断线。
+    feed_stall_seconds: float = Field(default=10.0, gt=0)
     feed_stall_cancel_retry_seconds: float = Field(default=1.0, gt=0)
     stop_at: dt.time = dt.time(15, 30)
     day_start: dt.time = dt.time(9, 0)

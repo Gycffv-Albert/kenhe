@@ -17,8 +17,10 @@ runtime:
   log_enabled: true
   # 行情轮询的阻塞超时（秒）
   poll_timeout_seconds: 0.2
-  # 行情停滞判定阈值（秒）：超时无 Tick 即判定停更并撤单
-  feed_stall_seconds: 5.0
+  # 行情停滞判定阈值（秒）：超时无 Tick 即判定停更并撤单。
+  # ETF 快照周期为 3 秒，阈值需留出漏一个快照的余量；5 秒会把正常抖动
+  # 误判为断线并提前撤掉 TTL 未到的委托，故放宽到 10 秒。
+  feed_stall_seconds: 10.0
   # 行情停滞期间重试撤单的间隔（秒）
   feed_stall_cancel_retry_seconds: 1.0
   # 正常停止时间（HH:MM），到时结束运行
