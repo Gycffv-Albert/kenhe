@@ -73,6 +73,8 @@ class CFGType(TypedDict):
     adverse_ofi_threshold: float
     adverse_flow_confirm_bps: float
     markout_mid_tolerance_seconds: float
+    trade_time_future_tolerance_seconds: float
+    position_cost_sanity_bps: float
     markout_snapshot_tolerance_seconds: float
     watchdog_cancel_retry_seconds: float
     half_spread_factor: float
@@ -156,6 +158,12 @@ CFG: CFGType = {
     'adverse_ofi_threshold': 2.0,
     'adverse_flow_confirm_bps': 4.0,
     'markout_mid_tolerance_seconds': 2.0,
+    # 成交回报时间戳超前容差：柜台时钟可能比本地快若干秒，超前在此范围内的
+    # 成交按“刚成交”处理，不整笔丢弃，否则成交账本会长期为空。
+    'trade_time_future_tolerance_seconds': 30.0,
+    # 持仓成本合理性上限（基点）：QMT 返回的 avg_price 可能是账户级混合成本，
+    # 偏离现价超过该比例时判定失真，不用它触发持仓止损。
+    'position_cost_sanity_bps': 3000.0,
     'markout_snapshot_tolerance_seconds': 2.0,
     'watchdog_cancel_retry_seconds': 2.0,
     'half_spread_factor': 0.5,
@@ -372,6 +380,10 @@ class StrategyState(SimpleNamespace):
     seen_codes: set[str]
     runtime_feed_stalled: bool
     feed_quote_paused: bool
+    internal_qty: int
+    internal_cost: float
+    position_cost_suspect: bool
+    trade_time_clamped_logged: bool
     feed_stall_cancelled: bool
     quote_session: str | None
     order_query_unknown: bool
@@ -478,6 +490,10 @@ class NoHedgeStrategy:
         self.state.runtime_feed_stalled = False
         self.state.feed_quote_paused = False
         self.state.feed_stall_cancelled = False
+        self.state.internal_qty = 0
+        self.state.internal_cost = 0.0
+        self.state.position_cost_suspect = False
+        self.state.trade_time_clamped_logged = False
         self.state.last_open_orders = []
         self.state.known_orders = {}
         self.state.order_query_failures = 0
@@ -623,6 +639,10 @@ class NoHedgeStrategy:
         self.state.runtime_feed_stalled = False
         self.state.feed_quote_paused = False
         self.state.feed_stall_cancelled = False
+        self.state.internal_qty = 0
+        self.state.internal_cost = 0.0
+        self.state.position_cost_suspect = False
+        self.state.trade_time_clamped_logged = False
         self.state.last_open_orders = []
         self.state.known_orders = {}
         self.state.order_query_failures = 0
@@ -2025,17 +2045,30 @@ class NoHedgeStrategy:
                 )
                 seen.add(trade_id)
                 continue
-            if (
-                event_time-now
-            ).total_seconds() > CFG['markout_mid_tolerance_seconds']:
+            future_seconds = (event_time-now).total_seconds()
+            if future_seconds > CFG['trade_time_future_tolerance_seconds']:
                 self.log.error(
-                    'TRADE_TIME_FUTURE 成交时间晚于当前时间 '
-                    'trade_id=%s value=%s；该成交已丢弃。',
+                    'TRADE_TIME_FUTURE 成交时间超出容差 '
+                    'trade_id=%s value=%s ahead=%.1fs max=%.0fs；该成交已丢弃。',
                     trade_id,
                     raw_time,
+                    future_seconds,
+                    CFG['trade_time_future_tolerance_seconds'],
                 )
                 seen.add(trade_id)
                 continue
+            if future_seconds > 0:
+                # 柜台时钟偏快属于环境问题，不能因此丢掉成交：
+                # 夹到当前时间后照常入账，保证持仓与成本账本连续。
+                if not self.state.trade_time_clamped_logged:
+                    self.state.trade_time_clamped_logged = True
+                    self.log.warn(
+                        'TRADE_TIME_CLAMPED 成交时间超前 %.1fs，按当前时间入账 '
+                        'trade_id=%s；柜台时钟与本地不一致，仅告警一次。',
+                        future_seconds,
+                        trade_id,
+                    )
+                event_time = now
             unresolved.discard(trade_id)
             mid_at_fill = self._snapshot_nearest(
                 event_time,
@@ -2066,6 +2099,7 @@ class NoHedgeStrategy:
             }
             events.append(event)
             added.append(event)
+            self._apply_internal_fill(side, amount, float(price))
             seen.add(trade_id)
             self.log.warn(
                 'ETF_FILL 成交回报 side=%s qty=%d price=%.6f mid=%.6f '
@@ -2079,6 +2113,83 @@ class NoHedgeStrategy:
             )
         self.state.adverse_fill_events = events
         return added
+
+    def _apply_internal_fill(self, side: str, amount: int, price: float) -> None:
+        """按成交回报维护本地移动加权成本。
+
+        QMT 的持仓 ``avg_price`` 在多标的账户里可能是账户级混合成本，不能直接
+        当作本标的成本；这里用成交流水自己记账，作为止损判定的第一数据源。
+
+        Args:
+            side: 成交方向，``buy`` 或 ``sell``。
+            amount: 成交数量。
+            price: 成交价格。
+        """
+        qty = int(self.state.internal_qty)
+        cost = float(self.state.internal_cost)
+        if side == 'buy':
+            new_qty = qty+amount
+            if new_qty <= 0:
+                return
+            self.state.internal_cost = (cost*qty+price*amount)/new_qty
+            self.state.internal_qty = new_qty
+            return
+        self.state.internal_qty = max(0, qty-amount)
+        if self.state.internal_qty == 0:
+            # 清仓后成本归零，避免残差被摊到下一轮极小持仓上。
+            self.state.internal_cost = 0.0
+
+    def _position_cost(self, mid: float):
+        """返回用于风控的持仓成本。
+
+        Args:
+            mid: 当前中间价。
+
+        Returns:
+            ``(avg_cost, source)``；成本不可信时返回 ``(None, reason)``。
+        """
+        position = _position(self.ctx)
+        if self.state.internal_qty > 0 and self.state.internal_cost > 0:
+            if position is None:
+                # 柜台暂无持仓快照时不推翻本地账本，避免查询空窗误清成本。
+                return float(self.state.internal_cost), 'internal'
+            broker_qty = int(getattr(position, 'total_amount', 0) or 0)
+            # 账本数量与柜台持仓严重不一致时说明有成交回报漏记，
+            # 此时本地成本同样不可信，回落到柜台成本并做合理性校验。
+            gap = abs(self.state.internal_qty-broker_qty)
+            tolerance = max(100, int(broker_qty*0.2))
+            if gap <= tolerance:
+                return float(self.state.internal_cost), 'internal'
+            self.log.warn(
+                'POSITION_LEDGER_MISMATCH 本地成交账本与柜台持仓不一致 '
+                'internal_qty=%d broker_qty=%d；改用柜台成本并校验。',
+                self.state.internal_qty,
+                broker_qty,
+            )
+            self.state.internal_qty = broker_qty
+            self.state.internal_cost = 0.0
+        if position is None:
+            return None, 'no_position'
+        avg_cost = float(getattr(position, 'avg_cost', 0.0) or 0.0)
+        if avg_cost <= 0:
+            return None, 'no_cost'
+        sanity_bps = CFG['position_cost_sanity_bps']
+        deviation_bps = abs(avg_cost/mid-1.0)*10000.0 if mid > 0 else 0.0
+        if deviation_bps > sanity_bps:
+            if not self.state.position_cost_suspect:
+                self.state.position_cost_suspect = True
+                self.log.error(
+                    'POSITION_COST_SUSPECT 持仓成本与现价严重偏离，判定不可信；'
+                    '本次不触发持仓止损 avg_cost=%.6f mid=%.6f deviation=%.0fbp '
+                    'max=%.0fbp；请核对账户持仓成本口径。',
+                    avg_cost,
+                    mid,
+                    deviation_bps,
+                    sanity_bps,
+                )
+            return None, 'suspect'
+        self.state.position_cost_suspect = False
+        return avg_cost, 'broker'
 
     def _fill_due_markouts(self, event: dict[str, Any], now: dt.datetime, horizons: Sequence[int]):
         tolerance = float(CFG['markout_snapshot_tolerance_seconds'])
@@ -2537,19 +2648,26 @@ class NoHedgeStrategy:
             self.state.position_stop_since = None
             self.state.position_stop_active = False
         elif position is not None and float(position.avg_cost) > 0:
+            avg_cost, cost_source = self._position_cost(price)
+            if avg_cost is None:
+                # 成本不可信时不能拿它触发止损，否则会误判成巨亏并反复锁死买入。
+                self.state.position_stop_since = None
+                self.state.position_stop_active = False
+                return
             position_loss_bps = (
-                price/float(position.avg_cost)-1.0
+                price/avg_cost-1.0
             )*10000.0
             if position_loss_bps <= -CFG['position_stop_bps']:
                 if not self.state.position_stop_active:
                     self.log.warn(
                         '%s ETF_POSITION_STOP_ARMED 持仓浮亏超限，暂停买入 '
-                        'loss_bp=%.1f avg_cost=%.6f mid=%.6f hold=%.0fs',
+                        'loss_bp=%.1f avg_cost=%.6f mid=%.6f hold=%.0fs source=%s',
                         stamp,
                         position_loss_bps,
-                        float(position.avg_cost),
+                        avg_cost,
                         price,
                         CFG['position_stop_seconds'],
+                        cost_source,
                     )
                 self.state.position_stop_active = True
                 if self.state.position_stop_since is None:

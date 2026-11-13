@@ -503,3 +503,98 @@ def test_quote_side_is_skipped_while_feed_paused(tmp_path: Path) -> None:
         assert cancelled == []
     finally:
         engine.close()
+
+
+def test_internal_cost_tracks_fills_and_resets_flat(tmp_path: Path) -> None:
+    """本地成交账本按移动加权维护成本，清仓后归零。"""
+    engine = _make_engine(tmp_path)
+    strategy = engine.strategy
+    try:
+        strategy.initialize()
+        strategy._apply_internal_fill("buy", 2700, 1.80)
+        assert strategy.state.internal_qty == 2700
+        assert abs(strategy.state.internal_cost - 1.80) < 1e-9
+
+        strategy._apply_internal_fill("buy", 2700, 1.82)
+        assert strategy.state.internal_qty == 5400
+        assert abs(strategy.state.internal_cost - 1.81) < 1e-9
+
+        strategy._apply_internal_fill("sell", 2700, 1.85)
+        assert strategy.state.internal_qty == 2700
+        # 卖出不改变剩余成本
+        assert abs(strategy.state.internal_cost - 1.81) < 1e-9
+
+        strategy._apply_internal_fill("sell", 2700, 1.85)
+        assert strategy.state.internal_qty == 0
+        assert strategy.state.internal_cost == 0.0
+    finally:
+        engine.close()
+
+
+def test_suspect_broker_cost_skips_position_stop(tmp_path: Path) -> None:
+    """柜台成本偏离现价过大时判定失真，不得据此触发止损。"""
+    engine = _make_engine(tmp_path)
+    strategy = engine.strategy
+    try:
+        strategy.initialize()
+        engine.broker.subportfolios[0].long_positions["159981.XSHE"] = Position(
+            total_amount=466,
+            closeable_amount=466,
+            avg_cost=27.44835,
+        )
+        strategy.state.internal_qty = 0
+        strategy.state.internal_cost = 0.0
+
+        avg_cost, source = strategy._position_cost(1.8015)
+
+        assert avg_cost is None
+        assert source == "suspect"
+        assert strategy.state.position_cost_suspect is True
+    finally:
+        engine.close()
+
+
+def test_internal_cost_wins_over_suspect_broker_cost(tmp_path: Path) -> None:
+    """本地账本与柜台持仓一致时，优先采用本地成本。"""
+    engine = _make_engine(tmp_path)
+    strategy = engine.strategy
+    try:
+        strategy.initialize()
+        engine.broker.subportfolios[0].long_positions["159981.XSHE"] = Position(
+            total_amount=5400,
+            closeable_amount=5400,
+            avg_cost=27.44835,
+        )
+        strategy._apply_internal_fill("buy", 5400, 1.80)
+
+        avg_cost, source = strategy._position_cost(1.8015)
+
+        assert source == "internal"
+        assert avg_cost is not None
+        assert abs(avg_cost - 1.80) < 1e-9
+    finally:
+        engine.close()
+
+
+def test_ledger_mismatch_falls_back_to_broker_cost(tmp_path: Path) -> None:
+    """账本数量与柜台严重不一致时回落到柜台成本并重置账本。"""
+    engine = _make_engine(tmp_path)
+    strategy = engine.strategy
+    try:
+        strategy.initialize()
+        engine.broker.subportfolios[0].long_positions["159981.XSHE"] = Position(
+            total_amount=2700,
+            closeable_amount=2700,
+            avg_cost=1.80,
+        )
+        strategy.state.internal_qty = 9000
+        strategy.state.internal_cost = 1.70
+
+        avg_cost, source = strategy._position_cost(1.80)
+
+        assert source == "broker"
+        assert avg_cost is not None and abs(avg_cost - 1.80) < 1e-9
+        assert strategy.state.internal_qty == 2700
+        assert strategy.state.internal_cost == 0.0
+    finally:
+        engine.close()
