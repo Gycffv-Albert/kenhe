@@ -104,6 +104,9 @@ class CFGType(TypedDict):
     stop_cooldown_max_seconds: float
     stop_resume_max_times: int
     stop_resume_grace_seconds: float
+    cancel_confirm_seconds: float
+    cancel_max_attempts: int
+    stuck_orders_max: int
 
 
 CFG: CFGType = {
@@ -187,6 +190,11 @@ CFG: CFGType = {
     'stop_cooldown_max_seconds': 1800.0,
     'stop_resume_max_times': 6,
     'stop_resume_grace_seconds': 120.0,
+    # 撤单确认：发出后等待券商回报，期间不重发；多次无效后判定券商撤单
+    # 失效，忽略该委托继续报价（模拟环境常见）。
+    'cancel_confirm_seconds': 3.0,
+    'cancel_max_attempts': 3,
+    'stuck_orders_max': 3,
 }
 
 def configure(params: dict[str, Any] | None = None) -> None:
@@ -389,6 +397,8 @@ class StrategyState(SimpleNamespace):
     stop_resume_count: int
     stop_cooldown_seconds: float
     stop_grace_until: Any
+    cancel_attempts: dict[Any, Any]
+    stuck_orders: set[Any]
 
 
 class NoHedgeStrategy:
@@ -450,6 +460,8 @@ class NoHedgeStrategy:
         self.state.stop_resume_count = 0
         self.state.stop_cooldown_seconds = CFG['stop_cooldown_seconds']
         self.state.stop_grace_until = None
+        self.state.cancel_attempts = {}
+        self.state.stuck_orders = set()
         self.state.quote_session = None
         self.state.history = []
         self.state.fair = None
@@ -633,6 +645,8 @@ class NoHedgeStrategy:
         self.state.stop_resume_count = 0
         self.state.stop_cooldown_seconds = CFG['stop_cooldown_seconds']
         self.state.stop_grace_until = None
+        self.state.cancel_attempts = {}
+        self.state.stuck_orders = set()
         self.state.day_start = float(self.ctx.portfolio.total_value)
         # 回撤熔断按“当日能否自动恢复：否”设计：峰值与 global_stop 每日重置，
         # 否则一次 1.25% 峰值回撤会让策略此后每天开市即只减仓，直到重启进程。
@@ -902,7 +916,7 @@ class NoHedgeStrategy:
                 known[order_id] = order
         return orders
 
-    def _open_orders(self):
+    def _open_orders(self, include_stuck: bool = False):
         try:
             raw = self.get_open_orders()
             orders = self._normalize_orders(raw)
@@ -934,6 +948,14 @@ class NoHedgeStrategy:
         self.state.last_order_query_ok = True
         self.state.last_order_query_error = None
         self.state.last_open_orders = list(orders)
+        if not include_stuck and self.state.stuck_orders:
+            # 撤单确认失效的委托不再参与报价与撤单判断，否则每 tick 都会
+            # 重试撤单并永久占用报价额度。
+            orders = [
+                order
+                for order in orders
+                if self._order_id(order, None) not in self.state.stuck_orders
+            ]
         if previous_failures or previous_unknown:
             self.log.warn(
                 '%s ETF_ORDER_QUERY_RECOVERED 订单查询恢复 failures=%d '
@@ -945,8 +967,8 @@ class NoHedgeStrategy:
             )
         return orders
 
-    def _open_orders_snapshot(self):
-        orders = self._open_orders()
+    def _open_orders_snapshot(self, include_stuck: bool = False):
+        orders = self._open_orders(include_stuck=include_stuck)
         return orders, bool(getattr(self.state, 'last_order_query_ok', False))
 
     def _all_orders(self):
@@ -1031,7 +1053,7 @@ class NoHedgeStrategy:
             self.state.orders[int(order_id)] = (now, float(limit))
 
     def _cleanup_orders(self, now: dt.datetime):
-        orders, query_ok = self._open_orders_snapshot()
+        orders, query_ok = self._open_orders_snapshot(include_stuck=True)
         if not query_ok:
             return
         active = {self._order_id(order) for order in orders}
@@ -1041,6 +1063,13 @@ class NoHedgeStrategy:
         for order_id in list(self.state.cancel_until):
             if order_id not in active and now >= self.state.cancel_until[order_id]:
                 del self.state.cancel_until[order_id]
+        # 委托真正结束后清除撤单计数与卡单标记，避免集合无限增长。
+        for order_id in list(self.state.cancel_attempts):
+            if order_id not in active:
+                self.state.cancel_attempts.pop(order_id, None)
+        for order_id in list(self.state.stuck_orders):
+            if order_id not in active:
+                self.state.stuck_orders.discard(order_id)
 
     def _cancel_all(self, etf_only: bool =False):
         targets = []
@@ -1165,7 +1194,7 @@ class NoHedgeStrategy:
         if elapsed < self.state.stop_cooldown_seconds:
             return True
         try:
-            has_orders = bool(self._open_orders())
+            has_orders = bool(self._open_orders(include_stuck=True))
         except Exception:
             # 委托状态不可确认时不能恢复报价。
             has_orders = True
@@ -1505,8 +1534,44 @@ class NoHedgeStrategy:
                 cancel_reason = 'ttl'
             if cancel_reason is None:
                 continue
+            attempts, last_at = self.state.cancel_attempts.get(order_id, (0, None))
+            if attempts >= CFG['cancel_max_attempts']:
+                if len(self.state.stuck_orders) >= CFG['stuck_orders_max']:
+                    self._decision_log(
+                        ('cancel_stuck', 'limit'),
+                        'limit',
+                        '%s ETF_CANCEL_STUCK_LIMIT 撤单失效委托已达上限 %d 笔；'
+                        '停止报价，请人工处理券商端挂单。',
+                        stamp,
+                        len(self.state.stuck_orders),
+                        level='error',
+                        repeat_seconds=CFG['decision_log_interval_seconds'],
+                    )
+                    return
+                # 多次撤单后券商侧委托仍未结束：判定撤单接口失效。
+                # 忽略该委托，不再重发、不再占用额度，让策略继续运行。
+                self.state.stuck_orders.add(order_id)
+                self.state.cancel_attempts.pop(order_id, None)
+                self._decision_log(
+                    ('cancel_stuck', side_key),
+                    'stuck:%d' % order_id,
+                    '%s ETF_CANCEL_STUCK 撤单 %d 次未生效，已忽略该委托 '
+                    'order_id=%s remaining=%d；策略继续报价，请在券商端人工核对。',
+                    stamp,
+                    attempts,
+                    order_id,
+                    self._order_remaining(active_order),
+                    level='error',
+                    repeat_seconds=CFG['decision_log_interval_seconds'],
+                )
+                continue
+            if (last_at is not None
+                    and (now-last_at).total_seconds() < CFG['cancel_confirm_seconds']):
+                # 撤单已发出，等待券商回报，期间不重复发送。
+                return
+            self.state.cancel_attempts[order_id] = (attempts+1, now)
             self.state.cancel_until[order_id] = now + dt.timedelta(
-                seconds=CFG['cancel_wait_seconds']
+                seconds=CFG['cancel_confirm_seconds']
             )
             try:
                 self.cancel_order(active_order)

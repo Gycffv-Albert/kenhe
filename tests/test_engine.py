@@ -326,3 +326,87 @@ def test_grace_window_suppresses_immediate_retrigger(tmp_path: Path) -> None:
         assert strategy.state.day_stop is True
     finally:
         engine.close()
+
+
+def test_cancel_failure_order_is_ignored_after_limit(tmp_path: Path) -> None:
+    """撤单多次仍无效时忽略该委托，不再重发，也不阻塞后续报价。"""
+    engine = _make_engine(tmp_path)
+    strategy = engine.strategy
+    try:
+        strategy.initialize()
+        now = dt.datetime.now()
+        order = cast(
+            JQOrder,
+            SimpleNamespace(
+                order_id=1477443585,
+                security="159981.XSHE",
+                is_buy=True,
+                amount=2700,
+                filled=0,
+                remaining=2700,
+                limit_price=1.793,
+                status="open",
+            ),
+        )
+        cancels: list[int] = []
+
+        def fake_cancel(target: JQOrder) -> None:
+            cancels.append(target.order_id)
+
+        def list_orders() -> list[JQOrder]:
+            return [order]
+
+        strategy.cancel_order = fake_cancel
+        strategy.get_open_orders = list_orders
+        strategy.state.latest = {"bid": 1.794, "ask": 1.795, "last": 1.794}
+        strategy.state.orders = {
+            1477443585: (now - dt.timedelta(seconds=120), 1.793)
+        }
+        strategy.state.cancel_attempts = {1477443585: (3, now)}
+        strategy.state.last_order_query_ok = True
+
+        strategy._quote_side(True, 1.793, 2700, active_orders=[order])
+
+        assert 1477443585 in strategy.state.stuck_orders
+        assert cancels == []
+        assert strategy._open_orders() == []
+        assert len(strategy._open_orders(include_stuck=True)) == 1
+    finally:
+        engine.close()
+
+
+def test_cancel_stuck_limit_stops_quoting(tmp_path: Path) -> None:
+    """卡单数量达到上限后停止报价，避免账户被塞满无法撤销的委托。"""
+    engine = _make_engine(tmp_path)
+    strategy = engine.strategy
+    try:
+        strategy.initialize()
+        now = dt.datetime.now()
+        order = cast(
+            JQOrder,
+            SimpleNamespace(
+                order_id=900,
+                security="159981.XSHE",
+                is_buy=True,
+                amount=100,
+                filled=0,
+                remaining=100,
+                limit_price=1.793,
+                status="open",
+            ),
+        )
+        def noop_cancel(target: JQOrder) -> None:
+            return None
+
+        strategy.cancel_order = noop_cancel
+        strategy.state.latest = {"bid": 1.794, "ask": 1.795, "last": 1.794}
+        strategy.state.orders = {900: (now - dt.timedelta(seconds=120), 1.793)}
+        strategy.state.cancel_attempts = {900: (3, now)}
+        strategy.state.stuck_orders = {1, 2, 3}
+        strategy.state.last_order_query_ok = True
+
+        strategy._quote_side(True, 1.793, 100, active_orders=[order])
+
+        assert 900 not in strategy.state.stuck_orders
+    finally:
+        engine.close()
