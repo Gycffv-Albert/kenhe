@@ -13,7 +13,13 @@ import pytest
 
 from etfmm.engine import RuntimeEngine
 from etfmm.feeds import QmtFeed
-from etfmm.models import JQOrder, LimitOrderStyle, RuntimeLogger, TickSnapshot
+from etfmm.models import (
+    JQOrder,
+    LimitOrderStyle,
+    Position,
+    RuntimeLogger,
+    TickSnapshot,
+)
 from etfmm.settings import Settings
 
 
@@ -245,3 +251,78 @@ def test_stale_tick_is_discarded_without_rewinding_day(tmp_path: Path) -> None:
     finally:
         engine.close()
 
+
+
+def test_risk_stop_resumes_after_cooldown(tmp_path: Path) -> None:
+    """冷却到点且已清仓时恢复报价，并把下次冷却时间翻倍。"""
+    engine = _make_engine(tmp_path)
+    strategy = engine.strategy
+    try:
+        strategy.initialize()
+        now = dt.datetime(2026, 11, 13, 10, 0, 0)
+        strategy.state.day_stop = True
+        strategy.state.forced_exit = True
+        strategy.state.exit_reason = "daily_loss"
+        strategy.state.stop_cooldown_seconds = 300.0
+
+        strategy.state.day_stop_since = now - dt.timedelta(seconds=100)
+        assert strategy._maybe_resume_from_stop(now) is True
+        assert strategy.state.day_stop is True
+
+        strategy.state.day_stop_since = now - dt.timedelta(seconds=301)
+        assert strategy._maybe_resume_from_stop(now) is False
+        assert strategy.state.day_stop is False
+        assert strategy.state.forced_exit is False
+        assert strategy.state.exit_reason is None
+        assert strategy.state.stop_resume_count == 1
+        assert strategy.state.stop_cooldown_seconds == 600.0
+        assert strategy.state.stop_grace_until == now + dt.timedelta(seconds=120)
+    finally:
+        engine.close()
+
+
+def test_risk_stop_waits_for_flat_position_and_resume_limit(tmp_path: Path) -> None:
+    """仍有持仓时不恢复；恢复次数用尽后保持只减仓。"""
+    engine = _make_engine(tmp_path)
+    strategy = engine.strategy
+    try:
+        strategy.initialize()
+        now = dt.datetime(2026, 11, 13, 10, 0, 0)
+        engine.broker.subportfolios[0].long_positions["159981.XSHE"] = Position(
+            total_amount=100,
+            closeable_amount=100,
+        )
+        strategy.state.day_stop = True
+        strategy.state.day_stop_since = now - dt.timedelta(seconds=999)
+        strategy.state.stop_cooldown_seconds = 300.0
+
+        assert strategy._maybe_resume_from_stop(now) is True
+        assert strategy.state.day_stop is True
+
+        engine.broker.subportfolios[0].long_positions.clear()
+        strategy.state.stop_resume_count = 6
+        assert strategy._maybe_resume_from_stop(now) is True
+        assert strategy.state.day_stop is True
+    finally:
+        engine.close()
+
+
+def test_grace_window_suppresses_immediate_retrigger(tmp_path: Path) -> None:
+    """恢复后的宽限期内不得立刻重新触发停止。"""
+    engine = _make_engine(tmp_path)
+    strategy = engine.strategy
+    try:
+        strategy.initialize()
+        now = dt.datetime.now()
+        strategy.state.day_start = 1e12
+        strategy.state.peak_equity = 1e12
+        strategy.state.stop_grace_until = now + dt.timedelta(seconds=60)
+
+        assert strategy._risk_stop() is False
+        assert strategy.state.day_stop is False
+
+        strategy.state.stop_grace_until = None
+        assert strategy._risk_stop() is True
+        assert strategy.state.day_stop is True
+    finally:
+        engine.close()

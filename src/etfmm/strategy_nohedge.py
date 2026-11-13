@@ -100,6 +100,10 @@ class CFGType(TypedDict):
     session_morning_end: str
     session_afternoon_start: str
     session_afternoon_end: str
+    stop_cooldown_seconds: float
+    stop_cooldown_max_seconds: float
+    stop_resume_max_times: int
+    stop_resume_grace_seconds: float
 
 
 CFG: CFGType = {
@@ -177,6 +181,12 @@ CFG: CFGType = {
     'session_morning_end': '11:30',
     'session_afternoon_start': '13:00',
     'session_afternoon_end': '15:00',
+    # 风控停机后的冷却恢复：到点解除只减仓，冷却逐次翻倍并限制次数，
+    # 避免一次触发把当日剩余时段完全锁死。
+    'stop_cooldown_seconds': 300.0,
+    'stop_cooldown_max_seconds': 1800.0,
+    'stop_resume_max_times': 6,
+    'stop_resume_grace_seconds': 120.0,
 }
 
 def configure(params: dict[str, Any] | None = None) -> None:
@@ -374,6 +384,11 @@ class StrategyState(SimpleNamespace):
     unresolved_trade_ids: set[Any]
     last_order_query_error_at: Any
     last_order_history_error_at: Any
+    day_stop_since: Any
+    global_stop_since: Any
+    stop_resume_count: int
+    stop_cooldown_seconds: float
+    stop_grace_until: Any
 
 
 class NoHedgeStrategy:
@@ -430,6 +445,11 @@ class NoHedgeStrategy:
         self.state.global_stop = False
         self.state.forced_exit = False
         self.state.exit_reason = None
+        self.state.day_stop_since = None
+        self.state.global_stop_since = None
+        self.state.stop_resume_count = 0
+        self.state.stop_cooldown_seconds = CFG['stop_cooldown_seconds']
+        self.state.stop_grace_until = None
         self.state.quote_session = None
         self.state.history = []
         self.state.fair = None
@@ -608,6 +628,11 @@ class NoHedgeStrategy:
         self.state.decision_state = {}
         self.state.exit_submitted = False
         self.state.invalid_tick_count = 0
+        self.state.day_stop_since = None
+        self.state.global_stop_since = None
+        self.state.stop_resume_count = 0
+        self.state.stop_cooldown_seconds = CFG['stop_cooldown_seconds']
+        self.state.stop_grace_until = None
         self.state.day_start = float(self.ctx.portfolio.total_value)
         # 回撤熔断按“当日能否自动恢复：否”设计：峰值与 global_stop 每日重置，
         # 否则一次 1.25% 峰值回撤会让策略此后每天开市即只减仓，直到重启进程。
@@ -616,6 +641,7 @@ class NoHedgeStrategy:
         q = self._etf_qty()
         if q:
             self.state.day_stop = True
+            self.state.day_stop_since = now
             self.state.forced_exit = True
             self.state.exit_reason = 'carry'
             self.log.warn(
@@ -1042,10 +1068,17 @@ class NoHedgeStrategy:
                 )
 
     def _risk_stop(self):
+        now = _clock(self.ctx)
+        if self.state.stop_grace_until is not None:
+            if now < self.state.stop_grace_until:
+                # 刚恢复的宽限期内不重复触发，否则恢复后下一 Tick 立刻再停。
+                return False
+            self.state.stop_grace_until = None
         equity = float(self.ctx.portfolio.total_value)
         self.state.peak_equity = max(self.state.peak_equity, equity)
         if not self.state.day_stop and equity <= self.state.day_start * (1.0 - CFG['daily_loss_fraction']):
             self.state.day_stop = True
+            self.state.day_stop_since = now
             self.state.exit_reason = self.state.exit_reason or 'daily_loss'
             self.log.error(
                 '%s ETF_DAY_STOP 触发当日亏损停止 equity=%.2f day_start=%.2f '
@@ -1058,6 +1091,7 @@ class NoHedgeStrategy:
             )
         if not self.state.global_stop and equity <= self.state.peak_equity * (1.0 - CFG['drawdown_fraction']):
             self.state.global_stop = True
+            self.state.global_stop_since = now
             self.state.exit_reason = self.state.exit_reason or 'drawdown'
             self.log.error(
                 '%s ETF_DRAWDOWN_STOP 触发回撤停止 equity=%.2f peak=%.2f '
@@ -1096,6 +1130,73 @@ class NoHedgeStrategy:
             previous_reason,
         )
         return True
+
+    def _maybe_resume_from_stop(self, now: dt.datetime) -> bool:
+        """风控停机冷却到点后恢复报价。
+
+        日损、回撤、隔夜库存和库存硬上限都会把当日切到只减仓；若一次触发
+        就锁死到收盘，一次行情抖动会让剩下半天完全停摆。这里在清仓完成、
+        无挂单且冷却到期后解除，冷却逐次翻倍并限制恢复次数，避免同一风险
+        反复触发。
+
+        Args:
+            now: 当前策略时间。
+
+        Returns:
+            True 表示仍处于停止状态，False 表示已恢复报价。
+        """
+        if not (self.state.day_stop or self.state.global_stop):
+            return False
+        since = self.state.day_stop_since or self.state.global_stop_since
+        if since is None:
+            return False
+        if self.state.stop_resume_count >= CFG['stop_resume_max_times']:
+            self._decision_log(
+                'stop_resume',
+                'exhausted',
+                '%s ETF_STOP_RESUME_EXHAUSTED 当日恢复次数已用尽 times=%d；'
+                '保持只减仓到收盘。',
+                now.strftime('%H:%M:%S'),
+                self.state.stop_resume_count,
+                repeat_seconds=CFG['decision_log_interval_seconds'],
+            )
+            return True
+        elapsed = (now-since).total_seconds()
+        if elapsed < self.state.stop_cooldown_seconds:
+            return True
+        try:
+            has_orders = bool(self._open_orders())
+        except Exception:
+            # 委托状态不可确认时不能恢复报价。
+            has_orders = True
+        if has_orders or self._etf_qty() > 0 or not self._quote_window(now):
+            return True
+        previous_reason = self.state.exit_reason
+        self.state.day_stop = False
+        self.state.global_stop = False
+        self.state.forced_exit = False
+        self.state.exit_reason = None
+        self.state.day_stop_since = None
+        self.state.global_stop_since = None
+        self.state.stop_resume_count += 1
+        self.state.stop_cooldown_seconds = min(
+            self.state.stop_cooldown_seconds*2.0,
+            CFG['stop_cooldown_max_seconds'],
+        )
+        self.state.stop_grace_until = now+dt.timedelta(
+            seconds=CFG['stop_resume_grace_seconds']
+        )
+        self.log.warn(
+            '%s ETF_STOP_RESUMED 冷却结束恢复报价 reason=%s elapsed=%.0fs '
+            'times=%d next_cooldown=%.0fs',
+            now.strftime('%H:%M:%S'),
+            previous_reason,
+            elapsed,
+            self.state.stop_resume_count,
+            self.state.stop_cooldown_seconds,
+        )
+        self._reset_decision('exit', 'exit_quote')
+        return False
 
     def _liquidate(self):
         now = _clock(self.ctx)
@@ -2274,6 +2375,8 @@ class NoHedgeStrategy:
             self.state.quote_session = session
 
         stopped = self._risk_stop()
+        if stopped:
+            stopped = self._maybe_resume_from_stop(now)
         self._maybe_resume_operational_exit(stopped, now)
         if stopped or self.state.forced_exit:
             exit_reason = self.state.exit_reason or 'risk_stop'
