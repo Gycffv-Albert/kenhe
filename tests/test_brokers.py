@@ -54,10 +54,10 @@ def test_timed_out_submit_blocks_next_order() -> None:
         # 第二个 Tick 再次下单：入口直接返回 None，不会触达券商接口。
         result = XtQuantBroker._submit_delta(
             broker,
-            "159981.XSHE",
+            "159981.SZ",
             100,
             limit=1.0,
-            pindex=0,
+            account_index=0,
             side="long",
         )
         assert result is None

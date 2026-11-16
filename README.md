@@ -6,7 +6,7 @@
 
 | 模块 | 职责 |
 | --- | --- |
-| 事件引擎 `engine.py` | 驱动 Tick、定时任务与交易日边界，向策略提供 `g` / `log` / `order` 等 JoinQuant 兼容全局 |
+| 事件引擎 `engine.py` | 驱动 Tick、定时任务与交易日边界，通过网关向策略提供交易和行情服务 |
 | 行情源 `feeds.py` | `QmtFeed` 订阅 MiniQMT 实时 Tick |
 | 交易适配 `brokers.py` | `PaperBroker` 本地撮合；`XtQuantBroker` 连接券商账户下单撤单 |
 | 策略 `strategy_nohedge.py` | ETF 单腿做市：报价、库存、退出流程、逆向选择保护 |
@@ -39,12 +39,12 @@ config/
 src/etfmm/
   cli.py                        Typer 子命令
   settings.py                   pydantic 配置模型与合并
-  engine.py                     JoinQuant 兼容事件引擎
+  engine.py                     QMT 策略事件引擎
   feeds.py                      MiniQMT 实时行情源
   brokers.py                    PaperBroker / XtQuantBroker
   strategy_nohedge.py           单腿 ETF 做市策略
   dashboard.py, web/            本地 PnL 监控台
-  models.py, symbols.py         数据模型与代码格式转换
+  models.py, symbols.py         数据模型与 QMT 代码规范化
 tests/                          CLI / 配置 / 监控台冒烟测试
 ```
 
@@ -81,7 +81,7 @@ uv run pyrefly check
 | 选项 | 作用 |
 | --- | --- |
 | `--config` | 追加一份 YAML 配置（低于 `settings.local.yaml`、高于 `settings.yaml`） |
-| `--strategy` | 替换 JoinQuant 兼容策略模块路径 |
+| `--strategy` | 加载自定义 QMT 策略模块 |
 | `--capital` | 模拟账户初始资金，或实盘上报权益 |
 | `--output` | 结果文件目录；缺省与日志目录 `runtime.log_dir` 相同 |
 | `--execution-mode` | 模拟撮合模式：`queue` / `touch` / `immediate` |
@@ -104,6 +104,10 @@ uv pip install --python $PythonExe -e .
 ```
 
 `qmt-nohedge` 只读行情、用本地模拟账户撮合；`qmt-nohedge-live` 读取所填账户的可用资金与可卖数量，并按同一套固定金额上限提交真实委托。
+
+在 Windows PowerShell 中，进入项目根目录后也可以用 `.\run.ps1` 启动单腿实盘。脚本使用项目虚拟环境和本机账户配置。
+
+行情、委托、持仓、配置和输出均使用 QMT 证券代码，例如 `159981.SZ`。自定义 `--strategy` 模块需要提供 `configure(params)` 和 `NoHedgeStrategy(context, gateway)`，生命周期方法为 `start()`、`on_day_start()`、`on_tick(tick)`、`on_day_end()`。参照内置策略的网关调用传入 QMT 证券代码和限价。
 
 > 实盘适配器按账户查询委托，退出或行情停滞时可能撤销账户内其它挂单，也会接管已有的 159981 持仓。请使用策略专用账户，先用模拟入口核对参数与行情。
 
@@ -168,14 +172,14 @@ markout 观察点为成交后 1/3/9/30/60 秒，参与统计最近 50 笔成交�
 
 | 时间 | 动作 |
 | --- | --- |
-| 09:00 | 引擎切换交易日，调用 `before_trading_start` |
+| 09:00 | 引擎切换交易日，调用 `on_day_start` |
 | 09:10 | 盘前准备：重置状态、重新订阅行情 |
 | 09:15–11:30 / 13:00–15:00 | 连续交易时段 |
 | 09:31–11:25 / 13:31–14:45 | 允许报价的窗口，窗口外只撤单 |
 | 09:16–11:30 / 13:01–15:00 | 行情看门狗分钟网格 |
 | 11:25 / 14:45 | 午间与尾盘退出窗口 |
 | 14:55 | 撤销全部挂单 |
-| 15:30 | 日终回调（`after_trading_end`、日终记录） |
+| 15:30 | 日终回调（`on_day_end`、日终记录） |
 | 15:31 | `hard_stop`，实盘循环强制退出，避免跨日持仓 |
 
 窗口外决策会记 `ETF_SESSION_CLOSED` / `ETF_QUOTE_WINDOW_CLOSED` 并撤单，不会残留报价。
@@ -243,7 +247,7 @@ http://127.0.0.1:8765/
 etfmm account-monitor
 ```
 
-该入口只查询真实 QMT 账户的权益、持仓、委托和成交并刷新页面。运行层会强制拦截 `order`、`order_target` 与 `cancel_order`，不会向券商提交委托。
+该入口只查询真实 QMT 账户的权益、持仓、委托和成交并刷新页面。运行层会强制拦截 `submit_order`、`submit_target_position` 与 `cancel_order`，不会向券商提交委托。
 
 ## 运行输出
 
@@ -282,9 +286,9 @@ uv run ruff format .
 uv run pyrefly check
 ```
 
-类型检查由 `pyrefly` 负责，配置在 `pyproject.toml` 的 `[tool.pyrefly]`：默认使用 `strict` 预设，检查 `src/etfmm` 与 `tests`。策略模块 `strategy_nohedge.py` 依赖运行时注入的 `g` / `log` / `order` 等 JoinQuant 全局对象，静态分析无法解析，因此从检查范围中排除。
+类型检查由 `pyrefly` 负责，配置在 `pyproject.toml` 的 `[tool.pyrefly]`：默认使用 `strict` 预设，检查 `src/etfmm` 与 `tests`，包括单腿策略。
 
-现有测试集中在 CLI 参数校验、配置合并与监控台接口，属于冒烟级覆盖；报价、风控与退出流程尚未有自动化测试，改动后建议先用 `qmt-nohedge` 加 `--duration-seconds` 做实盘行情下的短时验证。
+离线测试覆盖 CLI、配置、监控台、报价与部分风控流程，也用假 SDK 检查行情到报单的代码一致性。要检查实际行情连接，可先用 `qmt-nohedge` 加 `--duration-seconds` 做实盘行情下的短时验证。
 
 ## 已知限制
 

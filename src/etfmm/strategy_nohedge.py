@@ -12,14 +12,14 @@ CODE_VERSION=159981_NO_HEDGE_QMT_V12_UNCAPPED_EXIT
 from builtins import abs, any, max, min, round, sum
 import bisect
 from types import SimpleNamespace
-from collections.abc import Iterable, MutableMapping, Sequence
+from collections.abc import Callable, Iterable, MutableMapping, Sequence
 from typing import Any, TypedDict, cast
 import datetime as dt
 import math
 
 import numpy as np
 
-from etfmm.models import LimitOrderStyle, SubPortfolioConfig
+from etfmm.models import AccountAllocation, Order, TickSnapshot
 
 
 CODE_VERSION = '159981_NO_HEDGE_QMT_V12_UNCAPPED_EXIT'
@@ -112,7 +112,7 @@ class CFGType(TypedDict):
 
 
 CFG: CFGType = {
-    'etf': '159981.XSHE',
+    'etf': '159981.SZ',
     'fee': 0.0001,
     'etf_tick': 0.001,
     'etf_lot': 100,
@@ -232,19 +232,8 @@ def _clock(context: Any):
     )
 
 def _position(context: Any):
-    positions = context.subportfolios[0].long_positions
+    positions = context.accounts[0].long_positions
     return positions.get(CFG['etf'])
-
-def _tick_value(tick: Any, names: tuple[str, ...], default: Any =None):
-    for name in names:
-        if hasattr(tick, name):
-            return getattr(tick, name)
-        try:
-            if name in tick:
-                return tick[name]
-        except (TypeError, KeyError):
-            pass
-    return default
 
 def _finite(value: Any):
     try:
@@ -314,13 +303,6 @@ def _mid_history_keep_seconds():
         int(CFG['adverse_live_window_seconds']),
     )+CFG['history_grace_seconds']
 
-def _trade_values(raw: Any) -> list[Any]:
-    if raw is None:
-        return []
-    if hasattr(raw, 'values'):
-        return list(raw.values())
-    return list(raw)
-
 def _markout_bps(side: str, fill_price: float, mid_price: float):
     if fill_price <= 0 or mid_price <= 0:
         return 0.0
@@ -349,7 +331,7 @@ def _adverse_widen_ticks(risk_bps: float):
 
 
 class StrategyState(SimpleNamespace):
-    """策略运行期状态。字段由 initialize() 建立，生命周期与策略实例一致。"""
+    """策略运行期状态。字段由 start() 建立，生命周期与策略实例一致。"""
 
     latest: dict[str, Any]
     exit_reason: str | None
@@ -391,13 +373,13 @@ class StrategyState(SimpleNamespace):
     last_trade_query_error_at: Any
     last_order_query_ok: bool
     last_date: str | None
-    known_orders: dict[Any, Any]
+    known_orders: dict[int, Order]
     exit_submitted: bool
     adverse_last_inventory: int
     adverse_book: Any
     seen_trade_ids: set[Any]
     last_submitted_price: dict[Any, Any]
-    last_open_orders: list[Any]
+    last_open_orders: list[Order]
     invalid_tick_count: int
     decision_state: dict[Any, Any]
     adverse_state: Any
@@ -423,41 +405,32 @@ class NoHedgeStrategy:
 
     ctx: Any
     log: Any
-    order: Any
-    cancel_order: Any
-    run_daily: Any
-    subscribe: Any
-    get_open_orders: Any
-    get_orders: Any
-    get_trades: Any
+    submit_order: Callable[[str, int, float], Order | None]
+    cancel_order: Callable[[Order], None]
+    schedule_daily: Callable[[Callable[[], None], str], None]
+    subscribe_tick: Callable[[str], None]
+    get_open_orders: Callable[[], list[Order]]
+    get_orders: Callable[[], dict[int, Order]]
+    get_trades: Callable[[], list[dict[str, Any]]]
     record: Any
-    set_subportfolios: Any
+    configure_accounts: Callable[[list[AccountAllocation]], None]
     state: StrategyState
 
     def __init__(self, context: Any, gateway: Any) -> None:
         self.ctx = context
         self.state = StrategyState()
         for name in (
-            "order", "cancel_order", "run_daily", "subscribe",
+            "submit_order", "cancel_order", "schedule_daily", "subscribe_tick",
             "get_open_orders", "get_orders", "get_trades", "record",
-            "set_subportfolios", "log",
+            "configure_accounts", "log",
         ):
             setattr(self, name, getattr(gateway, name))
 
 
-    def initialize(self):
-        """初始化策略状态和每日调度。
-
-        Raises:
-            ValueError: 运行频率不是 Tick 时抛出。
-        """
-        frequency = getattr(getattr(self.ctx, 'run_params', None), 'frequency', None)
-        if frequency != 'tick':
-            raise ValueError('请选择 Tick 行情')
-        cash = float(self.ctx.portfolio.starting_cash)
-        self.set_subportfolios([
-            SubPortfolioConfig(cash=cash, type='stock'),
-        ])
+    def start(self):
+        """初始化策略状态和每日调度。"""
+        cash = float(self.ctx.account_summary.starting_cash)
+        self.configure_accounts([AccountAllocation(cash=cash, kind='stock')])
 
         self.state.last_date = None
         self.state.last_process_at = None
@@ -518,32 +491,27 @@ class NoHedgeStrategy:
         self.state.exit_submitted = False
         self.state.invalid_tick_count = 0
 
-        self._subscribe_codes([CFG['etf']])
-        self.run_daily(
+        self.subscribe_tick(CFG['etf'])
+        self.schedule_daily(
             self._before_market,
-            time=CFG['before_market_time'],
-            reference_security=CFG['etf'],
+            CFG['before_market_time'],
         )
-        self.run_daily(
+        self.schedule_daily(
             self._request_break_exit,
-            time=CFG['break_exit_time'],
-            reference_security=CFG['etf'],
+            CFG['break_exit_time'],
         )
-        self.run_daily(
+        self.schedule_daily(
             self._request_close_exit,
-            time=CFG['close_exit_time'],
-            reference_security=CFG['etf'],
+            CFG['close_exit_time'],
         )
-        self.run_daily(
+        self.schedule_daily(
             self._cancel_for_close,
-            time=CFG['close_cancel_time'],
-            reference_security=CFG['etf'],
+            CFG['close_cancel_time'],
         )
         for watchdog_time in self._watchdog_times():
-            self.run_daily(
+            self.schedule_daily(
                 self._feed_watchdog,
-                time=watchdog_time,
-                reference_security=CFG['etf'],
+                watchdog_time,
             )
         self.log.info(
             'STRATEGY_START 策略启动 CODE_VERSION=%s venue=QMT assets=ETF_ONLY '
@@ -601,17 +569,13 @@ class NoHedgeStrategy:
         for key in keys:
             state.pop(key, None)
 
-    def _subscribe_codes(self, codes: Sequence[str]):
-        for code in codes:
-            self.subscribe(code, 'tick')
-
-    def before_trading_start(self):
+    def on_day_start(self):
         """在每个交易日开始前重置策略状态。"""
         self._start_day()
 
     def _before_market(self):
         self._start_day()
-        self._subscribe_codes([CFG['etf']])
+        self.subscribe_tick(CFG['etf'])
 
     def _start_day(self):
         now = _clock(self.ctx)
@@ -673,7 +637,7 @@ class NoHedgeStrategy:
         self.state.stop_grace_until = None
         self.state.cancel_attempts = {}
         self.state.stuck_orders = set()
-        self.state.day_start = float(self.ctx.portfolio.total_value)
+        self.state.day_start = float(self.ctx.account_summary.total_value)
         # 回撤熔断按“当日能否自动恢复：否”设计：峰值与 global_stop 每日重置，
         # 否则一次 1.25% 峰值回撤会让策略此后每天开市即只减仓，直到重启进程。
         self.state.peak_equity = self.state.day_start
@@ -696,7 +660,7 @@ class NoHedgeStrategy:
             'global_stop=%s',
             day,
             self.state.day_start,
-            float(self.ctx.portfolio.available_cash),
+            float(self.ctx.account_summary.available_cash),
             q,
             self.state.global_stop,
         )
@@ -709,11 +673,11 @@ class NoHedgeStrategy:
         position = _position(self.ctx)
         if position is None:
             return 0
-        return max(0, int(position.closeable_amount))
+        return max(0, int(position.sellable_amount))
 
-    def _store_tick(self, tick: Any, now: dt.datetime | None = None):
-        bid = _finite(_tick_value(tick, ('b1_p', 'bid1_price', 'bidPrice')))
-        ask = _finite(_tick_value(tick, ('a1_p', 'ask1_price', 'askPrice')))
+    def _store_tick(self, tick: TickSnapshot, now: dt.datetime) -> None:
+        bid = _finite(tick.b1_p)
+        ask = _finite(tick.a1_p)
         # 双边有效盘口直接接受；单边盘口（涨跌停）与停牌 Tick 也接受，
         # 缺失边记 0 交由 _quote_unavailable_reason 拦截报价，
         # 否则涨跌停/停牌期间行情中断会误触发看门狗与撤单。
@@ -728,18 +692,15 @@ class NoHedgeStrategy:
             count = int(getattr(self.state, 'invalid_tick_count', 0)) + 1
             self.state.invalid_tick_count = count
             if count == 1 or count % 200 == 0:
-                stamp = now or self._clock_from_tick(tick) or dt.datetime.now()
                 self.log.warn(
                     '%s ETF_TICK_INVALID 无效盘口 Tick 已忽略 count=%d bid=%s ask=%s',
-                    stamp.strftime('%H:%M:%S'),
+                    now.strftime('%H:%M:%S'),
                     count,
                     bid,
                     ask,
                 )
             return
-        last = _finite(
-            _tick_value(tick, ('current', 'last_price', 'lastPrice'))
-        )
+        last = _finite(tick.current)
         if last is None or last <= 0:
             last = (
                 (bid + ask) / 2.0
@@ -748,50 +709,20 @@ class NoHedgeStrategy:
             )
         if last <= 0:
             return
-        tick_at = self._clock_from_tick(tick)
+        tick_at = _coerce_datetime(tick.dt, None)
         self.state.latest = {
             'bid': bid,
             'ask': ask,
             'last': last,
-            'bid_volume': max(
-                0.0,
-                float(
-                    _finite(
-                        _tick_value(tick, ('b1_v', 'bid1_volume', 'bidVol'))
-                    )
-                    or 0.0
-                ),
-            ),
-            'ask_volume': max(
-                0.0,
-                float(
-                    _finite(
-                        _tick_value(tick, ('a1_v', 'ask1_volume', 'askVol'))
-                    )
-                    or 0.0
-                ),
-            ),
+            'bid_volume': max(0.0, _finite(tick.b1_v) or 0.0),
+            'ask_volume': max(0.0, _finite(tick.a1_v) or 0.0),
             'dt': tick_at,
             'event_at': tick_at,
             'received_wall_at': dt.datetime.now(),
-            'high_limit': _finite(
-                _tick_value(
-                    tick,
-                    ('high_limit', 'highLimit', 'limit_up', 'up_limit'),
-                )
-            ),
-            'low_limit': _finite(
-                _tick_value(
-                    tick,
-                    ('low_limit', 'lowLimit', 'limit_down', 'down_limit'),
-                )
-            ),
-            'paused': bool(_tick_value(tick, ('paused',), False)),
+            'high_limit': _finite(tick.high_limit),
+            'low_limit': _finite(tick.low_limit),
+            'paused': tick.paused,
         }
-
-    def _clock_from_tick(self, tick: Any):
-        value = _tick_value(tick, ('dt', 'time', 'datetime'))
-        return _coerce_datetime(value, None)
 
     def _quote_age_seconds(self, now: dt.datetime):
         if not self.state.latest:
@@ -826,10 +757,6 @@ class NoHedgeStrategy:
 
     def _fresh_quote(self, now: dt.datetime):
         return self._quote_unavailable_reason(now) is None
-
-    def _tick_code(self, tick: Any):
-        value = _tick_value(tick, ('code', 'security', 'symbol'), '')
-        return str(value).upper()
 
     def _watchdog_times(self):
         values = []
@@ -916,36 +843,10 @@ class NoHedgeStrategy:
     def _cancel_for_close(self):
         self._cancel_all()
 
-    def _normalize_orders(self, raw: Any):
-        if raw is None:
-            raise RuntimeError('订单查询返回空对象')
-        orders = []
-        if hasattr(raw, 'items'):
-            for key, order in raw.items():
-                if self._order_id(order, None) is None:
-                    try:
-                        order.order_id = key
-                    except Exception:
-                        pass
-                orders.append(order)
-        elif hasattr(raw, 'values'):
-            orders = list(raw.values())
-        else:
-            orders = list(raw)
-        known = getattr(self.state, 'known_orders', None)
-        if known is None:
-            known = {}
-            self.state.known_orders = known
-        for order in orders:
-            order_id = self._order_id(order, None)
-            if order_id is not None:
-                known[order_id] = order
-        return orders
-
-    def _open_orders(self, include_stuck: bool = False):
+    def _open_orders(self, include_stuck: bool = False) -> list[Order]:
         try:
-            raw = self.get_open_orders()
-            orders = self._normalize_orders(raw)
+            orders = list(self.get_open_orders())
+            self.state.known_orders.update({order.order_id: order for order in orders})
         except Exception as exc:
             self.state.last_order_query_ok = False
             self.state.last_order_query_error = str(exc) or type(exc).__name__
@@ -980,7 +881,7 @@ class NoHedgeStrategy:
             orders = [
                 order
                 for order in orders
-                if self._order_id(order, None) not in self.state.stuck_orders
+                if order.order_id not in self.state.stuck_orders
             ]
         if previous_failures or previous_unknown:
             self.log.warn(
@@ -997,10 +898,10 @@ class NoHedgeStrategy:
         orders = self._open_orders(include_stuck=include_stuck)
         return orders, bool(getattr(self.state, 'last_order_query_ok', False))
 
-    def _all_orders(self):
+    def _all_orders(self) -> list[Order]:
         try:
-            raw = self.get_orders()
-            orders = self._normalize_orders(raw)
+            orders = list(self.get_orders().values())
+            self.state.known_orders.update({order.order_id: order for order in orders})
         except Exception as exc:
             last_log = getattr(self.state, 'last_order_history_error_at', None)
             now_wall = dt.datetime.now()
@@ -1018,71 +919,21 @@ class NoHedgeStrategy:
             return list(getattr(self.state, 'known_orders', {}).values())
         return orders
 
-    def _order_map(self):
-        values = {}
-        for order in self._all_orders():
-            order_id = self._order_id(order, None)
-            if order_id is not None:
-                values[order_id] = order
-        for order in self._open_orders():
-            order_id = self._order_id(order, None)
-            if order_id is not None:
-                values[order_id] = order
-        return values
+    def _order_map(self) -> dict[int, Order]:
+        orders = {order.order_id: order for order in self._all_orders()}
+        orders.update({order.order_id: order for order in self._open_orders()})
+        return orders
 
-    def _order_security(self, order: Any):
-        return str(_tick_value(
-            order,
-            ('security', 'symbol', 'stock_code'),
-            '',
-        )).upper()
-
-    def _order_is_buy(self, order: Any):
-        value = _tick_value(order, ('is_buy',), None)
-        if value is not None:
-            return bool(value)
-        side = str(_tick_value(order, ('side', 'order_side'), '')).upper()
-        return side in ('BUY', 'BID', 'LONG', 'OPEN_LONG')
-
-    def _order_remaining(self, order: Any):
-        remaining = _finite(_tick_value(order, ('remaining',), None))
-        if remaining is not None:
-            return max(0, int(remaining))
-        amount = _finite(_tick_value(order, ('amount', 'quantity'), None))
-        filled = _finite(_tick_value(order, ('filled', 'traded_volume'), 0))
-        if amount is None:
-            return 0
-        return max(0, int(amount)-int(filled or 0))
-
-    def _order_limit(self, order: Any):
-        return _finite(_tick_value(
-            order,
-            ('limit_price', 'price', 'order_price'),
-            None,
-        ))
-
-    def _order_id(self, order: Any, default: Any =-1):
-        value = _tick_value(order, ('order_id', 'id'), default)
-        if value is None:
-            return default
-        try:
-            return int(value)
-        except (TypeError, ValueError):
-            return default
-
-    def _remember(self, order: Any, now: dt.datetime, limit: float):
-        if order is None:
-            return
-        order_id = self._order_id(order, None)
-        if order_id is not None:
-            self.state.known_orders[int(order_id)] = order
-            self.state.orders[int(order_id)] = (now, float(limit))
+    def _remember(self, order: Order | None, now: dt.datetime, limit: float) -> None:
+        if order is not None:
+            self.state.known_orders[order.order_id] = order
+            self.state.orders[order.order_id] = (now, limit)
 
     def _cleanup_orders(self, now: dt.datetime):
         orders, query_ok = self._open_orders_snapshot(include_stuck=True)
         if not query_ok:
             return
-        active = {self._order_id(order) for order in orders}
+        active = {order.order_id for order in orders}
         for order_id in list(self.state.orders):
             if order_id not in active:
                 del self.state.orders[order_id]
@@ -1100,7 +951,7 @@ class NoHedgeStrategy:
     def _cancel_all(self, etf_only: bool =False):
         targets = []
         for order in list(self._open_orders()):
-            if etf_only and self._order_security(order) != CFG['etf']:
+            if etf_only and order.security != CFG['etf']:
                 continue
             targets.append(order)
         if targets:
@@ -1118,7 +969,7 @@ class NoHedgeStrategy:
             except Exception as exc:
                 self.log.error(
                     'ETF_CANCEL_FAILED 撤单失败 order_id=%s error=%s',
-                    self._order_id(order),
+                    order.order_id,
                     exc,
                 )
 
@@ -1129,7 +980,7 @@ class NoHedgeStrategy:
                 # 刚恢复的宽限期内不重复触发，否则恢复后下一 Tick 立刻再停。
                 return False
             self.state.stop_grace_until = None
-        equity = float(self.ctx.portfolio.total_value)
+        equity = float(self.ctx.account_summary.total_value)
         self.state.peak_equity = max(self.state.peak_equity, equity)
         if not self.state.day_stop and equity <= self.state.day_start * (1.0 - CFG['daily_loss_fraction']):
             self.state.day_stop = True
@@ -1272,7 +1123,7 @@ class NoHedgeStrategy:
             return
         if active:
             for active_order in active:
-                order_id = self._order_id(active_order)
+                order_id = active_order.order_id
                 stamp = self.state.orders.get(order_id, (None, 0.0))[0]
                 cancel_after = self.state.cancel_until.get(order_id)
                 exit_ttl_elapsed = (
@@ -1298,7 +1149,7 @@ class NoHedgeStrategy:
                             'remaining=%d attempts=%d',
                             now.strftime('%H:%M:%S'),
                             order_id,
-                            self._order_remaining(active_order),
+                            active_order.remaining,
                             self.state.exit_cancel_attempts,
                         )
                     except Exception as exc:
@@ -1443,12 +1294,7 @@ class NoHedgeStrategy:
             else CFG['etf_tick']
         )
         limit = _round_price(max(limit, floor), True)
-        submitted = self.order(
-            CFG['etf'],
-            -amount,
-            style=LimitOrderStyle(limit),
-            pindex=0,
-        )
+        submitted = self.submit_order(CFG['etf'], -amount, limit)
         self._remember(submitted, _clock(self.ctx), limit)
         if submitted is None:
             self.log.error(
@@ -1468,7 +1314,7 @@ class NoHedgeStrategy:
                 self.state.exit_reason,
             )
 
-    def _quote_side(self, buy: bool, price: float, amount: int, risk_reduction: bool =False, active_orders: list[Any] | None =None):
+    def _quote_side(self, buy: bool, price: float, amount: int, risk_reduction: bool =False, active_orders: list[Order] | None =None):
         security = CFG['etf']
         side = '买入' if buy else '卖出'
         side_key = 'buy' if buy else 'sell'
@@ -1507,7 +1353,7 @@ class NoHedgeStrategy:
         active = [
             order
             for order in active_orders
-            if self._order_security(order) == security and self._order_is_buy(order) == buy
+            if order.security == security and order.is_buy == buy
         ]
         quote = self.state.latest
         if not quote:
@@ -1526,7 +1372,7 @@ class NoHedgeStrategy:
             inventory_room = CFG['max_inventory_notional'] - self._etf_qty() * mid
             reserved_notional = 0.0
             for active_order in active:
-                limit = self._order_limit(active_order)
+                limit = _finite(active_order.limit_price)
                 if limit is None or limit <= 0:
                     amount = 0
                     self._decision_log(
@@ -1539,12 +1385,12 @@ class NoHedgeStrategy:
                         repeat_seconds=CFG['decision_log_interval_seconds'],
                     )
                     break
-                reserved_notional += self._order_remaining(active_order) * max(mid, limit)
+                reserved_notional += active_order.remaining * max(mid, limit)
             inventory_room -= reserved_notional
             if inventory_room < -1e-6:
                 amount = 0
         for active_order in active:
-            order_id = self._order_id(active_order)
+            order_id = active_order.order_id
             stamp_at, old_price = self.state.orders.get(order_id, (None, float('nan')))
             age = (
                 float('inf')
@@ -1566,7 +1412,7 @@ class NoHedgeStrategy:
             cancel_reason = None
             if amount <= 0:
                 cancel_reason = 'target_zero'
-            elif self._order_remaining(active_order) > amount:
+            elif active_order.remaining > amount:
                 cancel_reason = 'downsize'
             elif repricing:
                 cancel_reason = 'reprice'
@@ -1600,7 +1446,7 @@ class NoHedgeStrategy:
                     stamp,
                     attempts,
                     order_id,
-                    self._order_remaining(active_order),
+                    active_order.remaining,
                     level='error',
                     repeat_seconds=CFG['decision_log_interval_seconds'],
                 )
@@ -1624,7 +1470,7 @@ class NoHedgeStrategy:
                     cancel_reason,
                     old_price,
                     price,
-                    self._order_remaining(active_order),
+                    active_order.remaining,
                     age,
                 )
             except Exception as exc:
@@ -1669,11 +1515,11 @@ class NoHedgeStrategy:
             price = max(price, quote['ask'])
         for other_order in active_orders:
             if (
-                self._order_security(other_order) != security
-                or self._order_is_buy(other_order) == buy
+                other_order.security != security
+                or other_order.is_buy == buy
             ):
                 continue
-            other = self._order_limit(other_order)
+            other = _finite(other_order.limit_price)
             if other is None:
                 self._decision_log(
                     ('quote_skip', side_key),
@@ -1686,7 +1532,7 @@ class NoHedgeStrategy:
                 )
                 return
             if not buy and risk_reduction:
-                other_id = self._order_id(other_order)
+                other_id = other_order.order_id
                 self.state.cancel_until[other_id] = now + dt.timedelta(
                     seconds=CFG['cancel_wait_seconds']
                 )
@@ -1742,7 +1588,7 @@ class NoHedgeStrategy:
             )
             return
         if buy:
-            cash = float(self.ctx.subportfolios[0].available_cash)
+            cash = float(self.ctx.accounts[0].available_cash)
             cash_qty = int(
                 cash / (price * (1.0 + CFG['fee'])) / CFG['etf_lot']
             ) * CFG['etf_lot']
@@ -1793,19 +1639,14 @@ class NoHedgeStrategy:
                 'inventory_room=%.2f sellable=%d price=%.6f',
                 stamp,
                 side,
-                float(self.ctx.subportfolios[0].available_cash),
+                float(self.ctx.accounts[0].available_cash),
                 inventory_room if buy else 0.0,
                 self._sellable(),
                 price,
                 repeat_seconds=CFG['decision_log_interval_seconds'],
             )
             return
-        submitted = self.order(
-            security,
-            amount if buy else -amount,
-            style=LimitOrderStyle(price),
-            pindex=0,
-        )
+        submitted = self.submit_order(security, amount if buy else -amount, price)
         self._remember(submitted, now, price)
         if submitted is None:
             self.log.warn(
@@ -1921,7 +1762,7 @@ class NoHedgeStrategy:
             return stamp, mid
         return None
 
-    def _query_trade_records(self) -> list[Any]:
+    def _query_trade_records(self) -> list[dict[str, Any]]:
         try:
             raw = self.get_trades()
         except Exception as exc:
@@ -1945,30 +1786,15 @@ class NoHedgeStrategy:
             return []
         self.state.trade_query_failures = 0
         self.state.last_trade_query_error_at = None
-        return _trade_values(raw)
+        return raw
 
-    def _resolve_trade_side(self, trade: Any, order_map: dict[int, Any]):
-        order_id = _finite(_tick_value(trade, ('order_id',), None))
-        order = (
-            order_map.get(int(order_id))
-            if order_id is not None
-            else None
-        )
-        if order is not None:
-            is_buy = _tick_value(order, ('is_buy',), None)
-            if is_buy is not None:
-                return 'buy' if bool(is_buy) else 'sell'
-        is_buy = _tick_value(trade, ('is_buy',), None)
-        if is_buy is not None:
-            return 'buy' if bool(is_buy) else 'sell'
-        if order is None:
+    def _resolve_trade_side(self, trade: dict[str, Any], order_map: dict[int, Order]):
+        order_id = _finite(trade.get('order_id'))
+        order = order_map.get(int(order_id)) if order_id is not None else None
+        is_buy = order.is_buy if order is not None else trade.get('is_buy')
+        if is_buy is None:
             return None
-        side = str(_tick_value(order, ('side', 'order_side'), '')).upper()
-        if side in ('BID', 'BUY', 'LONG', 'OPEN_LONG'):
-            return 'buy'
-        if side in ('ASK', 'SELL', 'SHORT', 'OPEN_SHORT'):
-            return 'sell'
-        return None
+        return 'buy' if is_buy else 'sell'
 
     def _ingest_trade_events(self, now: dt.datetime, mid: float):
         events = getattr(self.state, 'adverse_fill_events', [])
@@ -1983,35 +1809,15 @@ class NoHedgeStrategy:
         added = []
         order_map = None
         for trade in self._query_trade_records():
-            security = str(_tick_value(
-                trade,
-                ('security', 'symbol', 'stock_code'),
-                '',
-            )).upper()
-            amount = abs(int(_finite(_tick_value(
-                trade,
-                ('amount', 'volume', 'traded_volume'),
-                0,
-            )) or 0))
-            price = _finite(_tick_value(
-                trade,
-                ('price', 'traded_price'),
-                None,
-            ))
-            raw_time = _tick_value(
-                trade,
-                ('time', 'trade_time', 'traded_time', 'dt'),
-                None,
-            )
+            security = str(trade.get('security', '')).upper()
+            amount = abs(int(_finite(trade.get('amount')) or 0))
+            price = _finite(trade.get('price'))
+            raw_time = trade.get('time')
             event_time = _coerce_datetime(raw_time, None)
-            trade_id = _tick_value(
-                trade,
-                ('trade_id', 'traded_id', 'id'),
-                None,
-            )
+            trade_id = trade.get('trade_id')
             if trade_id is None:
                 trade_id = (
-                    _tick_value(trade, ('order_id',), ''),
+                    trade.get('order_id', ''),
                     str(raw_time),
                     security,
                     amount,
@@ -2032,7 +1838,7 @@ class NoHedgeStrategy:
                         'TRADE_DIRECTION_UNRESOLVED 成交方向未确定 '
                         'trade_id=%s order_id=%s；该成交将重试，暂不计入。',
                         trade_id,
-                        _tick_value(trade, ('order_id',), ''),
+                        trade.get('order_id', ''),
                     )
                     unresolved.add(trade_id)
                 continue
@@ -2109,7 +1915,7 @@ class NoHedgeStrategy:
                 float(price),
                 fill_mid if fill_mid is not None else 0.0,
                 float(spread_capture) if spread_capture is not None else 0.0,
-                _tick_value(trade, ('order_id',), ''),
+                trade.get('order_id', ''),
             )
         self.state.adverse_fill_events = events
         return added
@@ -2585,7 +2391,7 @@ class NoHedgeStrategy:
                 exit_reason,
                 self._etf_qty(),
                 self._sellable(),
-                float(self.ctx.portfolio.total_value),
+                float(self.ctx.account_summary.total_value),
                 len(getattr(self.state, 'last_open_orders', [])),
                 level='warning',
             )
@@ -2634,7 +2440,7 @@ class NoHedgeStrategy:
             return
         self._reset_decision('model')
         q = self._etf_qty()
-        equity = float(self.ctx.portfolio.total_value)
+        equity = float(self.ctx.account_summary.total_value)
         price = (self.state.latest['bid'] + self.state.latest['ask']) / 2.0
         if price <= 0:
             return
@@ -2833,7 +2639,7 @@ class NoHedgeStrategy:
                 buy_block or '-',
                 sell_block or '-',
                 equity,
-                float(self.ctx.subportfolios[0].available_cash),
+                float(self.ctx.accounts[0].available_cash),
             )
             self.state.last_diagnostic_at = now
             if not self.state.model_ready_logged:
@@ -2886,19 +2692,19 @@ class NoHedgeStrategy:
             )
             self.state.last_record_at = now
 
-    def handle_tick(self, tick: Any):
+    def on_tick(self, tick: TickSnapshot) -> None:
         """处理单个 ETF Tick 并驱动策略决策。
 
         Args:
             tick: 最新 Tick 行情对象。
         """
-        code = self._tick_code(tick)
+        code = tick.code
         if not code:
             return
         now = _clock(self.ctx)
         if self.state.last_date != now.strftime('%Y-%m-%d'):
             self._start_day()
-            self._subscribe_codes([CFG['etf']])
+            self.subscribe_tick(CFG['etf'])
         if code != CFG['etf']:
             return
         self._store_tick(tick, now)
@@ -2956,11 +2762,11 @@ class NoHedgeStrategy:
         self.state.last_process_at = now
         self._handle_decision()
 
-    def after_trading_end(self):
+    def on_day_end(self):
         """撤销未完成委托并记录日终结果。"""
         self._cancel_all()
         q = self._etf_qty()
-        equity = float(self.ctx.portfolio.total_value)
+        equity = float(self.ctx.account_summary.total_value)
         pnl = equity - self.state.day_start
         position = _position(self.ctx)
         if q:

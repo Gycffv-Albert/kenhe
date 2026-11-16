@@ -17,6 +17,7 @@ def test_default_settings_load() -> None:
     settings = Settings.load()
 
     assert settings.runtime.starting_cash > 0
+    assert settings.strategy.etf == "159981.SZ"
     assert settings.strategy.max_inventory_notional == 100_000.0
     assert settings.dashboard.enabled
     assert settings.dashboard.open_browser
@@ -89,6 +90,12 @@ def test_invalid_values_are_rejected() -> None:
     """验证非法资金和交易单位会被配置校验拒绝。"""
     with pytest.raises(ValidationError):
         RuntimeSettings(starting_cash=-1.0)
+
+
+def test_etf_config_requires_qmt_exchange_suffix() -> None:
+    """无交易所后缀的证券代码在连接交易服务前报错。"""
+    with pytest.raises(ValidationError, match="strategy.etf"):
+        Settings.load(overrides={"strategy": {"etf": "159981"}})
 
 
 def test_open_order_statuses_match_xtconstant_enum() -> None:

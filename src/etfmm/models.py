@@ -44,67 +44,13 @@ class TickSnapshot:
     source_volume: float = 0.0
     source_pvolume: float = 0.0
 
-    @property
-    def security(self) -> str:
-        """返回内部格式的证券代码。"""
-        return self.code
 
-    @property
-    def symbol(self) -> str:
-        """返回兼容 QMT 的证券代码。"""
-        return self.code
+@dataclass
+class AccountAllocation:
+    """运行时账户及其初始资金。"""
 
-    @property
-    def last_price(self) -> float:
-        """返回最新成交价。"""
-        return self.current
-
-    @property
-    def bid1_price(self) -> float:
-        """返回买一价。"""
-        return self.b1_p
-
-    @property
-    def ask1_price(self) -> float:
-        """返回卖一价。"""
-        return self.a1_p
-
-    @property
-    def bid1_volume(self) -> float:
-        """返回买一量。"""
-        return self.b1_v
-
-    @property
-    def ask1_volume(self) -> float:
-        """返回卖一量。"""
-        return self.a1_v
-
-
-class LimitOrderStyle:
-    """限价委托参数。"""
-
-    def __init__(self, price: float):
-        """初始化限价委托。
-
-        Args:
-            price: 委托限价。
-        """
-        self.price: float = float(price)
-        self.limit_price: float = float(price)
-
-
-class SubPortfolioConfig:
-    """子账户初始化配置。"""
-
-    def __init__(self, cash: float, type: str):
-        """初始化子账户配置。
-
-        Args:
-            cash: 子账户初始资金。
-            type: 子账户类型，例如 ``stock`` 或 ``futures``。
-        """
-        self.cash: float = float(cash)
-        self.type: str = str(type)
+    cash: float
+    kind: str
 
 
 @dataclass
@@ -112,12 +58,12 @@ class Position:
     """账户持仓快照。"""
 
     total_amount: int = 0
-    closeable_amount: int = 0
+    sellable_amount: int = 0
     avg_cost: float = 0.0
 
 
 @dataclass
-class JQOrder:
+class Order:
     """订单对象。"""
 
     order_id: int
@@ -125,8 +71,7 @@ class JQOrder:
     amount: int
     is_buy: bool
     limit_price: float
-    style: LimitOrderStyle
-    pindex: int
+    account_index: int
     side: str
     entrust_time: pd.Timestamp
     filled: int = 0
@@ -145,7 +90,7 @@ class JQOrder:
         return max(0, int(self.amount) - int(self.filled))
 
 
-class SubPortfolio:
+class AccountState:
     """运行时子账户状态。"""
 
     def __init__(self, cash: float, account_type: str):
@@ -161,7 +106,7 @@ class SubPortfolio:
         self.margin = 0.0
         self.long_positions: dict[str, Position] = {}
         self.short_positions: dict[str, Position] = {}
-        self.type = account_type
+        self.kind = account_type
 
 
 class AccountView(Protocol):
@@ -171,7 +116,7 @@ class AccountView(Protocol):
     available_cash: float
 
 
-class Portfolio:
+class AccountSummary:
     """账户组合代理。"""
 
     def __init__(self, broker: AccountView, starting_cash: float):

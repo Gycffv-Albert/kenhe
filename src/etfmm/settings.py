@@ -8,12 +8,15 @@ from __future__ import annotations
 
 import datetime as dt
 import os
+import re
 from enum import StrEnum
 from pathlib import Path
 from typing import Any
 
 import yaml
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+
+from .symbols import normalize_code
 
 PACKAGE_ROOT = Path(__file__).resolve().parent
 PROJECT_ROOT = PACKAGE_ROOT.parents[1]
@@ -174,11 +177,11 @@ class DashboardSettings(_Section):
 
 
 class StrategySettings(_Section):
-    """注入策略模块 ``CFG`` 的参数集合。"""
+    """传给策略模块 ``CFG`` 的参数集合。"""
 
     model_config = ConfigDict(extra="allow")
 
-    etf: str = "159981.XSHE"
+    etf: str = "159981.SZ"
     max_order_notional: float = Field(default=5000.0, gt=0)
     max_inventory_notional: float = Field(default=100_000.0, gt=0)
     max_quote_shares: int = Field(default=30_000, gt=0)
@@ -245,6 +248,14 @@ class StrategySettings(_Section):
     quote_afternoon_start: str = "13:31"
     quote_afternoon_end: str = "14:45"
 
+    @field_validator("etf")
+    @classmethod
+    def _validate_etf(cls, value: str) -> str:
+        code = normalize_code(value)
+        if re.fullmatch(r"[0-9]{6}\.(SZ|SH|BJ)", code) is None:
+            raise ValueError("strategy.etf 必须使用 QMT 证券代码，例如 159981.SZ")
+        return code
+
     def runtime_values(self, broker: BrokerSettings) -> dict[str, Any]:
         """生成策略运行时参数，并合并交易成本规则。
 
@@ -252,7 +263,7 @@ class StrategySettings(_Section):
             broker: 提供手续费、最小变动价位和交易单位的配置。
 
         Returns:
-            可直接注入策略模块的配置字典。
+            可直接传给策略模块的配置字典。
         """
         values = self.model_dump(mode="json")
         values["fee"] = broker.fee_rate
@@ -307,7 +318,7 @@ class Settings(BaseModel):
         return cls.model_validate(merged)
 
     def strategy_params(self) -> dict[str, Any]:
-        """生成注入策略模块的完整参数字典。
+        """生成传给策略模块的完整参数字典。
 
         Returns:
             包含策略、交易成本和交易时段参数的字典。

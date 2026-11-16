@@ -1,51 +1,11 @@
-"""内部代码与 QMT 证券代码转换工具。"""
+"""QMT 证券代码工具。"""
 
 from __future__ import annotations
 
-JQ_TO_QMT = {
-    ".XSHE": ".SZ",
-    ".XSHG": ".SH",
-    ".XSGE": ".SF",
-    ".XZCE": ".ZF",
-    ".XDCE": ".DF",
-    ".CCFX": ".IF",
-    ".XINE": ".INE",
-    ".XGFEX": ".GF",
-}
 
-QMT_TO_JQ = {value: key for key, value in JQ_TO_QMT.items()}
-
-
-def jq_to_qmt(code: str) -> str:
-    """将内部证券代码转换为 QMT 代码。
-
-    Args:
-        code: 内部格式的证券代码。
-
-    Returns:
-        转换后的 QMT 格式证券代码。
-    """
-    value = str(code).strip().upper()
-    for suffix, replacement in JQ_TO_QMT.items():
-        if value.endswith(suffix):
-            return value[: -len(suffix)] + replacement
-    return value
-
-
-def qmt_to_jq(code: str) -> str:
-    """将 QMT 证券代码转换为内部代码。
-
-    Args:
-        code: QMT 格式的证券代码。
-
-    Returns:
-        转换后的内部格式证券代码。
-    """
-    value = str(code).strip().upper()
-    for suffix, replacement in QMT_TO_JQ.items():
-        if value.endswith(suffix):
-            return value[: -len(suffix)] + replacement
-    return value
+def normalize_code(code: str) -> str:
+    """规范 QMT 证券代码的大小写和两端空白。"""
+    return code.strip().upper()
 
 
 def product_of(code: str) -> str:
@@ -57,7 +17,7 @@ def product_of(code: str) -> str:
     Returns:
         代码标准化后的前两个字符。
     """
-    return str(code).strip().upper()[:2]
+    return normalize_code(code)[:2]
 
 
 def is_futures_code(code: str) -> bool:
@@ -69,5 +29,5 @@ def is_futures_code(code: str) -> bool:
     Returns:
         期货代码返回 ``True``，否则返回 ``False``。
     """
-    value = str(code).strip().upper()
-    return value.endswith((".XSGE", ".XZCE", ".XDCE", ".CCFX", ".XINE", ".XGFEX"))
+    value = normalize_code(code)
+    return value.endswith((".SF", ".ZF", ".DF", ".IF", ".INE", ".GF"))

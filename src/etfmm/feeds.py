@@ -6,7 +6,6 @@ import datetime as dt
 import queue
 import threading
 from collections.abc import Iterable
-from types import SimpleNamespace
 from typing import Any
 
 import numpy as np
@@ -15,10 +14,7 @@ from xtquant import xtdata
 
 from .models import RuntimeLogger, TickSnapshot
 from .settings import FeedSettings
-from .symbols import jq_to_qmt, qmt_to_jq
-
-INSTRUMENT_START_SENTINEL = dt.date(2020, 1, 1)
-INSTRUMENT_END_SENTINEL = dt.date(2099, 12, 31)
+from .symbols import normalize_code
 
 
 def _first(value: Any, default: float = 0.0) -> float:
@@ -79,7 +75,6 @@ class QmtFeed:
         self._events: queue.Queue[TickSnapshot] = queue.Queue()
         self._lock = threading.Lock()
         self._subscriptions: dict[str, int | None] = {}
-        self._reverse: dict[str, str] = {}
         self._details: dict[str, dict[str, Any]] = {}
         self.latest: dict[str, TickSnapshot] = {}
         self._dropped_ticks = 0
@@ -93,7 +88,7 @@ class QmtFeed:
     def _snapshot(self, qmt_code: str, row: dict[str, Any]) -> TickSnapshot | None:
         if not row:
             return None
-        jq_code = self._reverse.get(qmt_code, qmt_to_jq(qmt_code))
+        qmt_code = normalize_code(qmt_code)
         if "timetag" in row and row["timetag"]:
             tick_dt = pd.Timestamp(str(row["timetag"]))
         else:
@@ -124,7 +119,7 @@ class QmtFeed:
             return None
         detail = self._details_for(qmt_code)
         return TickSnapshot(
-            code=jq_code,
+            code=qmt_code,
             dt=pd.Timestamp(tick_dt),
             current=last,
             b1_p=bid,
@@ -176,11 +171,10 @@ class QmtFeed:
         """订阅指定证券的 Tick 行情。
 
         Args:
-            codes: 内部格式证券代码集合。
+            codes: QMT 格式证券代码集合。
         """
-        for jq_code in codes:
-            qmt_code = jq_to_qmt(jq_code)
-            self._reverse[qmt_code] = jq_code
+        for code in codes:
+            qmt_code = normalize_code(code)
             if qmt_code in self._subscriptions:
                 continue
             subscription = self.xtdata.subscribe_quote(
@@ -190,8 +184,7 @@ class QmtFeed:
             )
             self._subscriptions[qmt_code] = subscription
             self.logger.info(
-                "QMT_SUBSCRIBE 订阅行情 %s -> %s id=%s",
-                jq_code,
+                "QMT_SUBSCRIBE 订阅行情 %s id=%s",
                 qmt_code,
                 subscription,
             )
@@ -209,7 +202,7 @@ class QmtFeed:
                         self.logger.warn(
                             "QMT_STALE_SNAPSHOT_SKIPPED 忽略非当日初始快照 "
                             "%s tick=%s；等待实时行情。",
-                            jq_code,
+                            qmt_code,
                             tick.dt,
                         )
 
@@ -217,10 +210,10 @@ class QmtFeed:
         """取消订阅指定证券行情。
 
         Args:
-            codes: 内部格式证券代码集合。
+            codes: QMT 格式证券代码集合。
         """
-        for jq_code in codes:
-            qmt_code = jq_to_qmt(jq_code)
+        for code in codes:
+            qmt_code = normalize_code(code)
             subscription = self._subscriptions.pop(qmt_code, None)
             if subscription is None:
                 continue
@@ -228,20 +221,20 @@ class QmtFeed:
                 self.xtdata.unsubscribe_quote(subscription)
                 self.logger.info(
                     "QMT_UNSUBSCRIBE 取消订阅 %s id=%s",
-                    jq_code,
+                    qmt_code,
                     subscription,
                 )
             except Exception as exc:
                 self.logger.warn(
                     "QMT_UNSUBSCRIBE_FAILED 取消订阅失败 %s id=%s error=%s",
-                    jq_code,
+                    qmt_code,
                     subscription,
                     exc,
                 )
 
     def close(self) -> None:
         """取消全部 QMT 行情订阅。"""
-        self.unsubscribe(list(self._reverse.values()))
+        self.unsubscribe(list(self._subscriptions))
 
     def remember(self, tick: TickSnapshot) -> None:
         """线程安全地缓存最新 Tick 快照。"""
@@ -259,44 +252,6 @@ class QmtFeed:
         except queue.Empty:
             return None
 
-    def settlement(self, codes: list[str], previous_date: dt.date) -> dict[str, float]:
-        """读取 QMT 上一交易日结算价。
-
-        Args:
-            codes: 证券代码列表。
-            previous_date: 上一交易日。
-
-        Returns:
-            证券代码与结算价的映射。
-
-        Raises:
-            KeyError: QMT 未返回有效结算价时抛出。
-        """
-        result: dict[str, float] = {}
-        qmt_codes = [jq_to_qmt(code) for code in codes]
-        full = self.xtdata.get_full_tick(qmt_codes)
-        for jq_code, qmt_code in zip(codes, qmt_codes, strict=False):
-            value = float((full.get(qmt_code) or {}).get("lastSettlementPrice") or 0.0)
-            if value <= 0:
-                history = self.xtdata.get_market_data_ex(
-                    ["lastSettlementPrice"],
-                    [qmt_code],
-                    period="tick",
-                    start_time=previous_date.strftime("%Y%m%d"),
-                    end_time=previous_date.strftime("%Y%m%d"),
-                    count=-1,
-                ).get(qmt_code)
-                if history is not None and not history.empty:
-                    value = float(
-                        pd.to_numeric(history["lastSettlementPrice"], errors="coerce")
-                        .dropna()
-                        .iloc[-1]
-                    )
-            if not np.isfinite(value) or value <= 0:
-                raise KeyError(f"QMT 未提供 {jq_code}（{qmt_code}）的上一交易日结算价")
-            result[jq_code] = value
-        return result
-
     def previous_trading_date(self, current: dt.date) -> dt.date:
         """通过 QMT 交易日历返回上一交易日。"""
         dates = self.xtdata.get_trading_dates(
@@ -313,21 +268,3 @@ class QmtFeed:
             }
         )
         return parsed[-1] if parsed else current - dt.timedelta(days=1)
-
-    def instrument_info(self, code: str) -> SimpleNamespace:
-        """返回 QMT 证券基础信息。"""
-        detail = self._details_for(jq_to_qmt(code))
-        try:
-            start = pd.to_datetime(str(detail.get("OpenDate")), format="%Y%m%d").date()
-        except (TypeError, ValueError):
-            start = INSTRUMENT_START_SENTINEL
-        try:
-            raw_end = str(detail.get("ExpireDate") or "")
-            end = (
-                INSTRUMENT_END_SENTINEL
-                if raw_end.startswith("9999")
-                else pd.to_datetime(raw_end, format="%Y%m%d").date()
-            )
-        except (TypeError, ValueError):
-            end = INSTRUMENT_END_SENTINEL
-        return SimpleNamespace(start_date=start, end_date=end)

@@ -39,7 +39,7 @@ runtime:
   session_morning_end: "11:30"
   session_afternoon_start: "13:00"
   session_afternoon_end: "15:00"
-  # 策略模块路径（JoinQuant 兼容接口）
+  # 本地 QMT 策略模块路径
   strategy_module: src/etfmm/strategy_nohedge.py
   # PCF 文件，仅对冲版 qmt-paper / qmt-live 需要
   pcf_path: data/159981_pcf.csv
@@ -113,7 +113,7 @@ dashboard:
 
 strategy:
   # 做市标的（策略内部证券代码格式）
-  etf: 159981.XSHE
+  etf: 159981.SZ
   # 单笔委托金额上限（元，按限价×数量）：核心的 5,00 元风控
   max_order_notional: 500.0
   # ETF 持仓市值硬上限（元）：超过即进入只减仓退出流程

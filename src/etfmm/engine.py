@@ -20,11 +20,10 @@ import pandas as pd
 from .brokers import BrokerBase, PaperBroker, XtQuantBroker
 from .feeds import QmtFeed
 from .models import (
-    JQOrder,
-    LimitOrderStyle,
-    Portfolio,
+    AccountAllocation,
+    AccountSummary,
+    Order,
     RuntimeLogger,
-    SubPortfolioConfig,
     TickSnapshot,
 )
 from .settings import Settings
@@ -144,7 +143,7 @@ class RuntimeEngine:
             )
         self.now = pd.Timestamp.now()
         self.current_day: dt.date | None = None
-        self.scheduled: list[tuple[dt.time, Callable[..., Any]]] = []
+        self.scheduled: list[tuple[dt.time, Callable[[], None]]] = []
         self._scheduled_done: set[tuple[str, dt.time]] = set()
         self._ended_days: set[str] = set()
         self._last_tick_monotonic: float | None = None
@@ -171,11 +170,9 @@ class RuntimeEngine:
         self.context = SimpleNamespace(
             current_dt=self.now.to_pydatetime(),
             previous_date=None,
-            run_params=SimpleNamespace(frequency="tick"),
-            portfolio=None,
-            subportfolios=[],
+            account_summary=AccountSummary(self.broker, runtime.starting_cash),
+            accounts=[],
         )
-        self.context.portfolio = Portfolio(self.broker, runtime.starting_cash)
         self._build_strategy()
         self._log_runtime_start()
         self._publish_dashboard(force=True)
@@ -267,7 +264,7 @@ class RuntimeEngine:
     def _build_dashboard_snapshot(self) -> dict[str, Any]:
         settings = self.settings
         dashboard = settings.dashboard
-        strategy_g = getattr(self.strategy, "state", None)
+        strategy_state = getattr(self.strategy, "state", None)
         strategy_cfg = getattr(self.strategy_module, "CFG", {}) or {}
         code = str(strategy_cfg.get("etf") or settings.strategy.etf)
         starting_cash = _number(settings.runtime.starting_cash, 1.0)
@@ -277,7 +274,7 @@ class RuntimeEngine:
         run_start_equity = _number(self.run_start_equity, starting_cash)
         if run_start_equity <= 0:
             run_start_equity = starting_cash
-        day_start = _number(getattr(strategy_g, "day_start", 0.0), equity)
+        day_start = _number(getattr(strategy_state, "day_start", 0.0), equity)
         if day_start <= 0:
             day_start = equity
         available_cash = _number(
@@ -285,7 +282,7 @@ class RuntimeEngine:
             0.0,
         )
 
-        raw_latest = getattr(strategy_g, "latest", None)
+        raw_latest = getattr(strategy_state, "latest", None)
         latest: dict[str, Any] = raw_latest if isinstance(raw_latest, dict) else {}
         tick = self.feed.latest.get(code)
         bid = _number(latest.get("bid"), getattr(tick, "b1_p", 0.0))
@@ -297,19 +294,19 @@ class RuntimeEngine:
         spread = max(0.0, ask - bid) if bid > 0 and ask > 0 else 0.0
         spread_bps = spread / mid * 10_000.0 if mid > 0 else 0.0
 
-        stock_portfolio = next(
+        stock_account = next(
             (
-                portfolio
-                for portfolio in getattr(self.broker, "subportfolios", [])
-                if getattr(portfolio, "type", "") == "stock"
+                account
+                for account in getattr(self.broker, "accounts", [])
+                if getattr(account, "kind", "") == "stock"
             ),
             None,
         )
         position = None
-        if stock_portfolio is not None:
-            position = getattr(stock_portfolio, "long_positions", {}).get(code)
+        if stock_account is not None:
+            position = getattr(stock_account, "long_positions", {}).get(code)
         position_amount = _integer(getattr(position, "total_amount", 0))
-        closeable_amount = _integer(getattr(position, "closeable_amount", 0))
+        sellable_amount = _integer(getattr(position, "sellable_amount", 0))
         avg_cost = _number(getattr(position, "avg_cost", 0.0))
         market_price = mid or last or avg_cost
         market_value = max(0.0, position_amount * market_price)
@@ -326,19 +323,19 @@ class RuntimeEngine:
             market_value / max_inventory if max_inventory > 0 else 0.0
         )
 
-        raw_adverse = getattr(strategy_g, "adverse_state", None)
+        raw_adverse = getattr(strategy_state, "adverse_state", None)
         adverse: dict[str, Any] = raw_adverse if isinstance(raw_adverse, dict) else {}
         risk = {
-            "day_stop": bool(getattr(strategy_g, "day_stop", False)),
-            "forced_exit": bool(getattr(strategy_g, "forced_exit", False)),
-            "exit_reason": str(getattr(strategy_g, "exit_reason", "") or ""),
+            "day_stop": bool(getattr(strategy_state, "day_stop", False)),
+            "forced_exit": bool(getattr(strategy_state, "forced_exit", False)),
+            "exit_reason": str(getattr(strategy_state, "exit_reason", "") or ""),
             "feed_stalled": bool(
-                getattr(strategy_g, "runtime_feed_stalled", False) or self._feed_stalled
+                getattr(strategy_state, "runtime_feed_stalled", False) or self._feed_stalled
             ),
             "order_query_unknown": bool(
-                getattr(strategy_g, "order_query_unknown", False)
+                getattr(strategy_state, "order_query_unknown", False)
             ),
-            "position_stop": bool(getattr(strategy_g, "position_stop_active", False)),
+            "position_stop": bool(getattr(strategy_state, "position_stop_active", False)),
             "buy_pause": bool(adverse.get("buy_pause", False)),
             "sell_pause": bool(adverse.get("sell_pause", False)),
             "buy_markout_bps": _number(adverse.get("buy_markout_bps", 0.0)),
@@ -346,7 +343,7 @@ class RuntimeEngine:
         }
 
         if self.live:
-            open_order_source = list(getattr(strategy_g, "last_open_orders", []) or [])
+            open_order_source = list(getattr(strategy_state, "last_open_orders", []) or [])
         else:
             open_order_source = [
                 order
@@ -462,12 +459,12 @@ class RuntimeEngine:
                 "day_start_equity": day_start,
                 "equity": equity,
                 "available_cash": available_cash,
-                "cash": _number(getattr(stock_portfolio, "cash", 0.0)),
+                "cash": _number(getattr(stock_account, "cash", 0.0)),
             },
             "position": {
                 "code": code,
                 "amount": position_amount,
-                "closeable": closeable_amount,
+                "closeable": sellable_amount,
                 "avg_cost": avg_cost,
                 "market_price": market_price,
                 "market_value": market_value,
@@ -488,7 +485,7 @@ class RuntimeEngine:
                 "mid": mid,
                 "spread": spread,
                 "spread_bps": spread_bps,
-                "fair": _number(getattr(strategy_g, "fair", 0.0)),
+                "fair": _number(getattr(strategy_state, "fair", 0.0)),
                 "trend_bps": trend_bps,
                 "high_limit": _number(
                     latest.get("high_limit"),
@@ -556,15 +553,15 @@ class RuntimeEngine:
         """用显式网关构造策略实例，不做模块级全局注入。"""
         gateway = SimpleNamespace(
             log=self.logger,
-            order=self.order,
+            submit_order=self.submit_order,
             cancel_order=self.cancel_order,
-            run_daily=self.run_daily,
-            subscribe=self.subscribe,
+            schedule_daily=self.schedule_daily,
+            subscribe_tick=self.subscribe_tick,
             get_open_orders=self.get_open_orders,
             get_orders=self.get_orders,
             get_trades=self.get_trades,
             record=self.record,
-            set_subportfolios=self._set_subportfolios,
+            configure_accounts=self._configure_accounts,
         )
         strategy_class = getattr(self.strategy_module, "NoHedgeStrategy", None)
         if strategy_class is None:
@@ -573,117 +570,32 @@ class RuntimeEngine:
             )
         self.strategy = strategy_class(self.context, gateway)
 
-    def _set_subportfolios(self, configs: list[SubPortfolioConfig]) -> None:
-        self.broker.set_subportfolios(configs)
-        self.context.subportfolios = self.broker.subportfolios
+    def _configure_accounts(self, configs: list[AccountAllocation]) -> None:
+        self.broker.configure_accounts(configs)
+        self.context.accounts = self.broker.accounts
         for item in configs:
             self.logger.info(
-                "RUNTIME_SUBPORTFOLIO 配置子账户 type=%s cash=%.2f",
-                getattr(item, "type", "-"),
-                float(getattr(item, "cash", 0.0)),
+                "RUNTIME_ACCOUNT_ALLOCATION 配置子账户 type=%s cash=%.2f",
+                item.kind,
+                item.cash,
             )
 
-    def run_daily(self, callback: Callable[..., Any], **kwargs: Any) -> None:
-        """注册每日定时回调。
-
-        Args:
-            callback: 到点执行的回调函数。
-            **kwargs: 包含 ``time`` 字段的调度参数。
-        """
-        raw = kwargs.get("time")
-        if raw is None:
-            return
-        parts = str(raw).split(":")
-        self.scheduled.append((dt.time(int(parts[0]), int(parts[1])), callback))
+    def schedule_daily(self, callback: Callable[[], None], at: str) -> None:
+        """按指定时刻注册每日回调。"""
+        hour, minute, *_ = at.split(":")
+        self.scheduled.append((dt.time(int(hour), int(minute)), callback))
         self.scheduled.sort(key=lambda item: item[0])
 
-    def subscribe(self, code: str, period: str = "tick") -> None:
-        """订阅指定证券的行情。
+    def subscribe_tick(self, code: str) -> None:
+        """订阅指定 QMT 证券的 Tick 行情。"""
+        self.logger.info("RUNTIME_SUBSCRIBE 订阅行情 code=%s period=tick", code)
+        self.feed.subscribe([code])
 
-        Args:
-            code: 证券代码。
-            period: 行情周期，本策略仅支持 ``tick``。
-
-        Raises:
-            ValueError: 请求非 Tick 周期时抛出。
-        """
-        if str(period) != "tick":
-            raise ValueError("159981 策略仅支持 Tick 行情订阅")
-        self.logger.info("RUNTIME_SUBSCRIBE 订阅行情 code=%s period=%s", code, period)
-        self.feed.subscribe([str(code)])
-
-    def read_file(self, name: str) -> bytes:
-        """读取策略允许访问的扩展数据文件。
-
-        Args:
-            name: 扩展数据文件名。
-
-        Returns:
-            文件二进制内容。
-
-        Raises:
-            FileNotFoundError: 文件名未注册或文件不存在时抛出。
-        """
-        paths = {
-            "159981_pcf.csv": self.settings.runtime.pcf_path,
-            "159981_contract_metadata.csv": self.settings.runtime.metadata_path,
-        }
-        try:
-            path = paths[str(name)]
-        except KeyError as exc:
-            raise FileNotFoundError(f"未配置扩展数据文件：{name}") from exc
-        return Path(path).read_bytes()
-
-    def get_extras(
-        self,
-        field_name: str,
-        codes: list[str],
-        start_date: Any = None,
-        end_date: Any = None,
-        df: bool = True,
-    ) -> pd.DataFrame:
-        """读取期货结算价扩展数据。
-
-        Args:
-            field_name: 扩展字段名。
-            codes: 证券代码列表。
-            start_date: 结算日期。
-            end_date: 未使用的结束日期。
-            df: 是否返回 DataFrame。
-
-        Returns:
-            以结算日期为索引的 DataFrame。
-
-        Raises:
-            ValueError: 请求不支持的扩展字段时抛出。
-        """
-        if field_name != "futures_sett_price":
-            raise ValueError(f"不支持读取扩展数据字段：{field_name}")
-        previous = pd.Timestamp(start_date).date()
-        values = self.feed.settlement(list(codes), previous)
-        return pd.DataFrame([values], index=[pd.Timestamp(previous)])
-
-    def get_current_tick(self, code: str) -> TickSnapshot | None:
-        """返回指定证券的最新 Tick 快照。"""
-        return self.feed.latest.get(str(code))
-
-    def get_current_data(self) -> dict[str, SimpleNamespace]:
-        """返回最新行情映射。"""
-        return {
-            code: SimpleNamespace(
-                last_price=tick.current,
-                high_limit=tick.high_limit,
-                low_limit=tick.low_limit,
-                paused=tick.paused,
-            )
-            for code, tick in self.feed.latest.items()
-        }
-
-    def get_open_orders(self) -> list[JQOrder]:
+    def get_open_orders(self) -> list[Order]:
         """返回当前未完成订单。"""
         return self.broker.get_open_orders()
 
-    def get_orders(self) -> dict[int, JQOrder]:
+    def get_orders(self) -> dict[int, Order]:
         """返回运行期订单映射。"""
         return self.broker.get_orders()
 
@@ -691,7 +603,7 @@ class RuntimeEngine:
         """返回运行期成交记录。"""
         return self.broker.get_trades()
 
-    def cancel_order(self, order: JQOrder) -> None:
+    def cancel_order(self, order: Order) -> None:
         """撤销指定订单。
 
         Args:
@@ -705,20 +617,20 @@ class RuntimeEngine:
             return
         self.broker.cancel_order(order)
 
-    def order(
+    def submit_order(
         self,
         security: str,
         amount: int,
-        style: LimitOrderStyle,
-        pindex: int = 0,
-    ) -> JQOrder | None:
+        limit_price: float,
+        account_index: int = 0,
+    ) -> Order | None:
         """按带方向的数量提交订单。
 
         Args:
             security: 证券代码。
             amount: 正数表示买入，负数表示卖出。
-            style: 委托价格参数。
-            pindex: 子账户索引。
+            limit_price: 委托限价。
+            account_index: 子账户索引。
 
         Returns:
             已提交订单；未提交时返回 ``None``。
@@ -731,24 +643,26 @@ class RuntimeEngine:
                 amount,
             )
             return None
-        return self.broker.order(security, amount, style, pindex=pindex)
+        return self.broker.submit_order(
+            security, amount, limit_price, account_index=account_index
+        )
 
-    def order_target(
+    def submit_target_position(
         self,
         security: str,
         target: int,
-        style: LimitOrderStyle,
+        limit_price: float,
         side: str = "long",
-        pindex: int = 0,
-    ) -> JQOrder | None:
+        account_index: int = 0,
+    ) -> Order | None:
         """将账户持仓调整到目标数量。
 
         Args:
             security: 证券代码。
             target: 目标持仓数量。
-            style: 委托价格参数。
+            limit_price: 委托限价。
             side: 持仓方向。
-            pindex: 子账户索引。
+            account_index: 子账户索引。
 
         Returns:
             已提交订单；无需交易时返回 ``None``。
@@ -761,12 +675,12 @@ class RuntimeEngine:
                 target,
             )
             return None
-        return self.broker.order_target(
+        return self.broker.submit_target_position(
             security,
             target,
-            style,
+            limit_price,
             side=side,
-            pindex=pindex,
+            account_index=account_index,
         )
 
     def record(self, **kwargs: Any) -> None:
@@ -816,7 +730,7 @@ class RuntimeEngine:
             float(self.broker.total_value),
             float(self.broker.available_cash),
         )
-        self.strategy.before_trading_start()
+        self.strategy.on_day_start()
 
     def _run_due_callbacks(self, now: pd.Timestamp) -> None:
         original = now
@@ -970,7 +884,7 @@ class RuntimeEngine:
         self.broker.on_tick(tick)
         self.broker.refresh(tick.dt)
         self._run_due_callbacks(tick.dt)
-        self.strategy.handle_tick(tick)
+        self.strategy.on_tick(tick)
         self._maybe_log_heartbeat(tick)
 
     def _maybe_log_heartbeat(self, tick: TickSnapshot) -> None:
@@ -995,8 +909,8 @@ class RuntimeEngine:
 
     def _position_amount(self, code: str) -> int:
         amount = 0
-        for portfolio in self.broker.subportfolios:
-            position = portfolio.long_positions.get(code)
+        for account in self.broker.accounts:
+            position = account.long_positions.get(code)
             if position is not None:
                 amount += int(position.total_amount)
         return amount
@@ -1051,17 +965,17 @@ class RuntimeEngine:
                 "FEED_WATCHDOG_ORDER_QUERY_FAILED 看门狗查询委托失败 error=%s",
                 exc,
             )
-        strategy_g = getattr(self.strategy, "state", None)
-        if strategy_g is not None:
+        strategy_state = getattr(self.strategy, "state", None)
+        if strategy_state is not None:
             # 已撤销委托：行情恢复后需要先确认无残留挂单再恢复报价。
-            strategy_g.feed_stall_cancelled = True
+            strategy_state.feed_stall_cancelled = True
 
     def _pause_for_feed_stall(self) -> None:
         """暂停策略报价，但保留行情处理与风险退出逻辑。"""
-        strategy_g = getattr(self.strategy, "state", None)
-        if strategy_g is not None:
-            strategy_g.runtime_feed_stalled = True
-            strategy_g.feed_quote_paused = True
+        strategy_state = getattr(self.strategy, "state", None)
+        if strategy_state is not None:
+            strategy_state.runtime_feed_stalled = True
+            strategy_state.feed_quote_paused = True
 
     def _raise_feed_stall_alert(self, gap: float, now: pd.Timestamp) -> None:
         """输出停滞告警，要求人工接管确认行情与委托状态。
@@ -1111,7 +1025,7 @@ class RuntimeEngine:
         )
         self._set_now(close_time)
         self._run_due_callbacks(close_time)
-        self.strategy.after_trading_end()
+        self.strategy.on_day_end()
         self.logger.info(
             "RUNTIME_DAY_END 交易日结束 date=%s equity=%.2f fills=%d",
             day,
@@ -1142,7 +1056,7 @@ class RuntimeEngine:
             "RUNTIME_ACCOUNT_MONITOR_START 实盘账户只读监控开始 account=%s",
             self.settings.qmt.stock_account,
         )
-        self.strategy.initialize()
+        self.strategy.start()
         now = pd.Timestamp.now()
         self._day_start(now.date())
         self._set_now(now)
@@ -1152,7 +1066,7 @@ class RuntimeEngine:
         last_order_refresh = 0.0
         last_trade_refresh = 0.0
         stop_reason = "monitor_stopped"
-        strategy_g = self.strategy.state
+        strategy_state = self.strategy.state
         code = str(getattr(self.strategy_module, "CFG", {}).get("etf", ""))
 
         try:
@@ -1175,7 +1089,7 @@ class RuntimeEngine:
                             self.broker.refresh(now, force=True)
                         else:
                             self.broker.refresh(now)
-                        strategy_g.last_open_orders = list(
+                        strategy_state.last_open_orders = list(
                             self.broker.get_open_orders()
                         )
                     except Exception as exc:
@@ -1252,7 +1166,7 @@ class RuntimeEngine:
             stop_at or "-",
             max_seconds if max_seconds is not None else "-",
         )
-        self.strategy.initialize()
+        self.strategy.start()
         self._publish_dashboard(force=True)
         started = pd.Timestamp.now()
         self._last_tick_monotonic = time.monotonic()
@@ -1352,15 +1266,15 @@ class RuntimeEngine:
             output / "records.csv", index=False, encoding="utf-8-sig"
         )
         positions = {}
-        for portfolio in self.broker.subportfolios:
+        for account in self.broker.accounts:
             for side, values in (
-                ("long", portfolio.long_positions),
-                ("short", portfolio.short_positions),
+                ("long", account.long_positions),
+                ("short", account.short_positions),
             ):
                 for code, position in values.items():
-                    positions[f"{portfolio.type}:{side}:{code}"] = {
+                    positions[f"{account.kind}:{side}:{code}"] = {
                         "amount": position.total_amount,
-                        "closeable": position.closeable_amount,
+                        "closeable": position.sellable_amount,
                         "avg_cost": position.avg_cost,
                     }
         summary = {

@@ -24,7 +24,6 @@ from .engine import RuntimeEngine
 from .feeds import QmtFeed
 from .models import RuntimeLogger
 from .settings import ExecutionMode, Settings
-from .symbols import jq_to_qmt
 
 APP_NAME = "etfmm"
 LIVE_CONFIRMATION = "I_UNDERSTAND_LIVE_TRADING"
@@ -568,7 +567,7 @@ def _check_connection(settings: Settings) -> dict[str, Any]:
         xtdata.connect(ip=settings.qmt.ip, port=settings.qmt.port)
     else:
         xtdata.connect(port=settings.qmt.port)
-    etf_qmt = jq_to_qmt(settings.strategy.etf)
+    etf_qmt = settings.strategy.etf
     tick = xtdata.get_full_tick([etf_qmt]).get(etf_qmt)
     runtime = settings.runtime
     return {
