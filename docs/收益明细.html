@@ -1,0 +1,212 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>三品种收益明细</title>
+<style>
+  :root{--ink:#1a1f2b;--ink2:#4a5568;--ink3:#7b8794;--line:#e3e8ef;--bg:#fff;--soft:#f7f9fc;
+        --blue:#1d4ed8;--blue-l:#eef3ff;--green:#0f766e;--red:#b91c1c;}
+  *{box-sizing:border-box}
+  body{margin:0;background:var(--soft);color:var(--ink);line-height:1.7;
+    font-family:-apple-system,BlinkMacSystemFont,"Segoe UI","Microsoft YaHei","PingFang SC",sans-serif;
+    -webkit-font-smoothing:antialiased}
+  .page{max-width:920px;margin:32px auto;background:var(--bg);padding:52px 56px 44px;border-radius:10px;
+    box-shadow:0 1px 3px rgba(16,24,40,.06),0 8px 24px rgba(16,24,40,.04)}
+  .eyebrow{font-size:12px;letter-spacing:.14em;text-transform:uppercase;color:var(--ink3);
+    font-weight:600;margin-bottom:10px}
+  h1{font-size:27px;margin:0 0 12px;letter-spacing:-.01em}
+  .lede{font-size:15px;color:var(--ink2);margin:0 0 6px}
+  .meta{font-size:13px;color:var(--ink3);margin-top:12px}
+  .meta span{margin-right:16px}
+  .summary{display:grid;grid-template-columns:repeat(3,1fr);gap:14px;margin:28px 0 8px}
+  .sc{border:1px solid var(--line);border-radius:8px;padding:16px}
+  .sc .l{font-size:12px;color:var(--ink3);margin-bottom:6px}
+  .sc .v{font-size:24px;font-weight:700;font-variant-numeric:tabular-nums}
+  .sc .n{font-size:12px;color:var(--ink3);margin-top:4px}
+  .sc.hi{border-color:#c7d7fe;background:var(--blue-l)}
+  .sc.hi .v{color:var(--blue)}
+  .sym{margin-top:36px;border-top:1px solid var(--line);padding-top:22px}
+  .sym-head{display:flex;align-items:baseline;gap:18px;flex-wrap:wrap;margin-bottom:14px}
+  .sym-code{font-size:19px;font-weight:700;letter-spacing:-.01em}
+  .sym-name{font-size:12px;color:var(--ink3)}
+  .sym-meta{font-size:12.5px;color:var(--ink3);flex:1}
+  .sym-delta{font-size:20px;font-weight:700;font-variant-numeric:tabular-nums}
+  .sym-delta span{font-size:13px;font-weight:600}
+  table.detail{width:100%;border-collapse:collapse;font-size:13.5px}
+  table.detail th{text-align:left;font-size:12px;font-weight:600;color:var(--ink3);
+    padding:9px 10px;border-bottom:1px solid var(--line)}
+  table.detail th:first-child{width:30%}
+  table.detail td{padding:8px 10px;border-bottom:1px solid #f1f3f6;font-variant-numeric:tabular-nums}
+  table.detail td.k{color:var(--ink2)}
+  table.detail tr:last-child td{border-bottom:none}
+  .note{margin-top:36px;padding:16px 18px;background:#fffbeb;border-left:3px solid #b45309;
+    border-radius:0 6px 6px 0;font-size:13.5px;color:#4a5568}
+  .note b{color:#b45309}
+  .note ul{margin:8px 0 0;padding-left:18px}
+  .note li{margin-bottom:5px}
+  .foot{margin-top:32px;padding-top:16px;border-top:1px solid var(--line);
+    font-size:12px;color:var(--ink3);display:flex;justify-content:space-between}
+  @media (max-width:720px){
+    .page{margin:0;border-radius:0;padding:28px 18px}
+    .summary{grid-template-columns:1fr}
+    table.detail{font-size:12.5px}
+  }
+  @media print{body{background:#fff}.page{box-shadow:none;margin:0;max-width:none;padding:0}
+    .sym{break-inside:avoid}}
+</style>
+</head>
+<body>
+<div class="page">
+  <div class="eyebrow">收益明细 · 2026-12-01</div>
+  <h1>三品种完整结果：基准 vs 尾盘减仓 90 分钟</h1>
+  <p class="lede">样本外逐日滚动标定。基准为收盘前一次性按对手价清仓，减仓组为收盘前 90 分钟起只报减仓方向（加仓量归零）。</p>
+  <div class="meta">
+    <span>159981：24 天数据 / 12 天样本外</span>
+    <span>159980、159985：20 天 / 8 天样本外</span>
+    <span>费率：ETF 万分之一双边</span>
+  </div>
+
+  <div class="summary">
+    <div class="sc">
+      <div class="l">三标的合计（基准）</div>
+      <div class="v">+2,727<span style="font-size:15px"> 元</span></div>
+      <div class="n">0.5% 累计收益</div>
+    </div>
+    <div class="sc hi">
+      <div class="l">三标的合计（减仓 90）</div>
+      <div class="v">+3,878<span style="font-size:15px"> 元</span></div>
+      <div class="n">0.9% 累计收益</div>
+    </div>
+    <div class="sc">
+      <div class="l">改善</div>
+      <div class="v" style="color:var(--green)">+1,150<span style="font-size:15px"> 元</span></div>
+      <div class="n">+42.2%</div>
+    </div>
+  </div>
+
+  
+    <section class="sym">
+      <div class="sym-head">
+        <div>
+          <div class="sym-code">159981</div>
+          <div class="sym-name">能化 ETF</div>
+        </div>
+        <div class="sym-meta">
+          日均成交额 9.54 亿 &nbsp;·&nbsp; 一手 172.2 元
+          &nbsp;·&nbsp; 12 个交易日
+        </div>
+        <div class="sym-delta" style="color:#0f766e">
+          +418 元 <span>(+12.1%)</span>
+        </div>
+      </div>
+      <table class="detail">
+        <thead><tr><th>指标</th><th>基准（一次砸盘清仓）</th><th>尾盘减仓 90 分钟</th></tr></thead>
+        <tbody><tr><td class="k">做市净收入</td><td>+2292</td><td>+1854</td></tr>
+<tr><td class="k">持仓损益</td><td>+1174</td><td>+2030</td></tr>
+<tr><td class="k">合计</td><td><b>+3465</b></td><td><b>+3884</b></td></tr>
+<tr><td class="k">清仓成本</td><td>574（滑点 +447 / 费 127）</td><td>30（滑点 +23 / 费 7）</td></tr>
+<tr><td class="k">资金占用</td><td>34.7 万</td><td>22.0 万</td></tr>
+<tr><td class="k">峰值库存</td><td>1887 手</td><td>1150 手</td></tr>
+<tr><td class="k">平均 |q|</td><td>395 手</td><td>272 手</td></tr>
+<tr><td class="k">做市年化</td><td>+14.7%</td><td>+19.1%</td></tr>
+<tr><td class="k">合计年化</td><td>+23.0%</td><td>+44.1%</td></tr>
+<tr><td class="k">日均收益</td><td>+288.8 元</td><td>+323.6 元</td></tr>
+<tr><td class="k">成交笔数</td><td>1,405</td><td>1,151</td></tr>
+<tr><td class="k">单笔中位</td><td>63 手</td><td>63 手</td></tr>
+<tr><td class="k">单笔净利</td><td>1.63 元</td><td>1.61 元</td></tr>
+<tr><td class="k">成交额</td><td>1527 万</td><td>1248 万</td></tr>
+<tr><td class="k">占市场成交额</td><td>0.133%</td><td>0.109%</td></tr>
+<tr><td class="k">capture</td><td>0.46 tick</td><td>0.44 tick</td></tr>
+<tr><td class="k">markout(5拍)</td><td>+0.04 tick</td><td>+0.06 tick</td></tr></tbody>
+      </table>
+    </section>
+
+    <section class="sym">
+      <div class="sym-head">
+        <div>
+          <div class="sym-code">159980</div>
+          <div class="sym-name">有色 ETF</div>
+        </div>
+        <div class="sym-meta">
+          日均成交额 5.32 亿 &nbsp;·&nbsp; 一手 189.8 元
+          &nbsp;·&nbsp; 8 个交易日
+        </div>
+        <div class="sym-delta" style="color:#0f766e">
+          +570 元 <span>(+341.1%)</span>
+        </div>
+      </div>
+      <table class="detail">
+        <thead><tr><th>指标</th><th>基准（一次砸盘清仓）</th><th>尾盘减仓 90 分钟</th></tr></thead>
+        <tbody><tr><td class="k">做市净收入</td><td>+632</td><td>+457</td></tr>
+<tr><td class="k">持仓损益</td><td>-465</td><td>+280</td></tr>
+<tr><td class="k">合计</td><td><b>+167</b></td><td><b>+737</b></td></tr>
+<tr><td class="k">清仓成本</td><td>248（滑点 +186 / 费 61）</td><td>37（滑点 +27 / 费 10）</td></tr>
+<tr><td class="k">资金占用</td><td>15.1 万</td><td>12.5 万</td></tr>
+<tr><td class="k">峰值库存</td><td>732 手</td><td>594 手</td></tr>
+<tr><td class="k">平均 |q|</td><td>239 手</td><td>156 手</td></tr>
+<tr><td class="k">做市年化</td><td>+13.9%</td><td>+12.1%</td></tr>
+<tr><td class="k">合计年化</td><td>+3.5%</td><td>+20.2%</td></tr>
+<tr><td class="k">日均收益</td><td>+20.9 元</td><td>+92.1 元</td></tr>
+<tr><td class="k">成交笔数</td><td>832</td><td>675</td></tr>
+<tr><td class="k">单笔中位</td><td>32 手</td><td>32 手</td></tr>
+<tr><td class="k">单笔净利</td><td>0.76 元</td><td>0.68 元</td></tr>
+<tr><td class="k">成交额</td><td>491 万</td><td>397 万</td></tr>
+<tr><td class="k">占市场成交额</td><td>0.115%</td><td>0.093%</td></tr>
+<tr><td class="k">capture</td><td>0.46 tick</td><td>0.42 tick</td></tr>
+<tr><td class="k">markout(5拍)</td><td>-0.03 tick</td><td>-0.02 tick</td></tr></tbody>
+      </table>
+    </section>
+
+    <section class="sym">
+      <div class="sym-head">
+        <div>
+          <div class="sym-code">159985</div>
+          <div class="sym-name">豆粕 ETF</div>
+        </div>
+        <div class="sym-meta">
+          日均成交额 2.06 亿 &nbsp;·&nbsp; 一手 208.8 元
+          &nbsp;·&nbsp; 8 个交易日
+        </div>
+        <div class="sym-delta" style="color:#0f766e">
+          +162 元 <span>(-17.9%)</span>
+        </div>
+      </div>
+      <table class="detail">
+        <thead><tr><th>指标</th><th>基准（一次砸盘清仓）</th><th>尾盘减仓 90 分钟</th></tr></thead>
+        <tbody><tr><td class="k">做市净收入</td><td>+146</td><td>+133</td></tr>
+<tr><td class="k">持仓损益</td><td>-1051</td><td>-876</td></tr>
+<tr><td class="k">合计</td><td><b>-905</b></td><td><b>-743</b></td></tr>
+<tr><td class="k">清仓成本</td><td>74（滑点 +52 / 费 22）</td><td>13（滑点 +9 / 费 4）</td></tr>
+<tr><td class="k">资金占用</td><td>7.2 万</td><td>7.2 万</td></tr>
+<tr><td class="k">峰值库存</td><td>322 手</td><td>322 手</td></tr>
+<tr><td class="k">平均 |q|</td><td>89 手</td><td>70 手</td></tr>
+<tr><td class="k">做市年化</td><td>+6.5%</td><td>+6.0%</td></tr>
+<tr><td class="k">合计年化</td><td>-32.7%</td><td>-27.7%</td></tr>
+<tr><td class="k">日均收益</td><td>-113.1 元</td><td>-92.8 元</td></tr>
+<tr><td class="k">成交笔数</td><td>589</td><td>508</td></tr>
+<tr><td class="k">单笔中位</td><td>11 手</td><td>11 手</td></tr>
+<tr><td class="k">单笔净利</td><td>0.25 元</td><td>0.26 元</td></tr>
+<tr><td class="k">成交额</td><td>132 万</td><td>115 万</td></tr>
+<tr><td class="k">占市场成交额</td><td>0.080%</td><td>0.070%</td></tr>
+<tr><td class="k">capture</td><td>0.50 tick</td><td>0.47 tick</td></tr>
+<tr><td class="k">markout(5拍)</td><td>+0.02 tick</td><td>+0.01 tick</td></tr></tbody>
+      </table>
+    </section>
+
+  <div class="note">
+    <b>读这张表要注意三点。</b>
+    <ul>
+      <li><strong>合计年化里含着持仓损益。</strong>159981 减仓组合计年化 44.1%，其中做市只占 19.1%，剩下来自 12 天行情向上的持仓收益。对外报数应拆开。</li>
+      <li><strong>159980 的改善来自持仓翻正，不是做市变好。</strong>做市年化反而从 13.9% 降到 12.1%，它过去在尾盘下跌中持续接货，切断后持仓从 -465 变 +280。</li>
+      <li><strong>159985 仍然亏。</strong>做市只赚 133，持仓亏 876。盘子 2 亿、挂量 12.6 手，做市净收入撑不起规模，减仓只是少亏。</li>
+    </ul>
+  </div>
+
+  <div class="foot">
+    <div>L1 五档做市 · 样本外滚动标定 · 费率 ETF 万分之一</div>
+    <div>2026-12-01</div>
+  </div>
+</div>
+</body>
+</html>

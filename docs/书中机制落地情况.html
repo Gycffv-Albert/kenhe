@@ -1,0 +1,295 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>研究汇总 · 书中机制的落地情况</title>
+<style>
+  :root{--ink:#1a1f2b;--ink2:#4a5568;--ink3:#7b8794;--line:#e3e8ef;--bg:#fff;--soft:#f7f9fc;
+        --blue:#1d4ed8;--blue-l:#eef3ff;--red:#b91c1c;--red-l:#fef2f2;--green:#0f766e;--green-l:#ecfdf5;
+        --amber:#b45309;--amber-l:#fffbeb;}
+  *{box-sizing:border-box}
+  body{margin:0;background:var(--soft);color:var(--ink);line-height:1.75;
+    font-family:-apple-system,BlinkMacSystemFont,"Segoe UI","Microsoft YaHei","PingFang SC",sans-serif;
+    -webkit-font-smoothing:antialiased}
+  .page{max-width:960px;margin:32px auto;background:var(--bg);padding:54px 58px 46px;border-radius:10px;
+    box-shadow:0 1px 3px rgba(16,24,40,.06),0 8px 24px rgba(16,24,40,.04)}
+  .eyebrow{font-size:12px;letter-spacing:.14em;text-transform:uppercase;color:var(--ink3);font-weight:600;margin-bottom:10px}
+  h1{font-size:28px;margin:0 0 12px;letter-spacing:-.01em;line-height:1.35}
+  .lede{font-size:15.5px;color:var(--ink2);margin:0 0 8px}
+  .meta{font-size:13px;color:var(--ink3);margin-top:14px}
+  .meta span{margin-right:18px}
+  h2{font-size:17px;margin:42px 0 14px;padding-bottom:9px;border-bottom:1px solid var(--line);font-weight:700}
+  h2 .num{color:var(--blue);margin-right:9px;font-variant-numeric:tabular-nums}
+  h3{font-size:14.5px;margin:24px 0 8px;font-weight:700;color:var(--ink)}
+  p{margin:0 0 13px}
+  strong{font-weight:650}
+  code{background:var(--soft);padding:1px 5px;border-radius:3px;font-size:12.5px;
+    font-family:ui-monospace,SFMono-Regular,Menlo,monospace}
+  table{width:100%;border-collapse:collapse;font-size:13.5px;margin:10px 0 16px}
+  th{text-align:left;font-size:12px;font-weight:600;color:var(--ink3);padding:9px 10px;
+    border-bottom:1px solid var(--line)}
+  td{padding:9px 10px;border-bottom:1px solid #f1f3f6;vertical-align:top}
+  td.k{color:var(--ink2)}
+  td.num{font-variant-numeric:tabular-nums;white-space:nowrap}
+  tr:last-child td{border-bottom:none}
+  .ok{color:var(--green);font-weight:650}
+  .no{color:var(--red);font-weight:650}
+  .part{color:var(--amber);font-weight:650}
+  .callout{border-left:3px solid var(--amber);background:var(--amber-l);padding:15px 17px;
+    border-radius:0 6px 6px 0;margin:14px 0;font-size:13.5px;color:var(--ink2)}
+  .callout b{color:var(--amber)}
+  .callout.bad{border-left-color:var(--red);background:var(--red-l)}
+  .callout.bad b{color:var(--red)}
+  .callout.ok{border-left-color:var(--green);background:var(--green-l)}
+  .callout.ok b{color:var(--green)}
+  .callout ul{margin:6px 0 0;padding-left:17px}
+  .callout li{margin-bottom:4px}
+  .foot{margin-top:40px;padding-top:16px;border-top:1px solid var(--line);
+    font-size:12px;color:var(--ink3);display:flex;justify-content:space-between;flex-wrap:wrap;gap:8px}
+  @media (max-width:720px){.page{margin:0;border-radius:0;padding:28px 18px}h1{font-size:22px}table{font-size:12.5px}}
+  @media print{body{background:#fff}.page{box-shadow:none;margin:0;max-width:none;padding:0}}
+</style>
+</head>
+<body>
+<div class="page">
+
+  <div class="eyebrow">研究汇总 · 2026-12-01</div>
+  <h1>书里的机制，落地了哪些、没落地哪些、试了发现不对的</h1>
+  <p class="lede">
+    参考书第 5 章给了做市的完整框架，但它的前提是「有做市资格、能日内回转、盘口较厚」。
+    我们把它拆成 10 个可独立验证的机制，逐个实现、逐个测，其中 4 个在有交易成本之后失效。
+  </p>
+  <div class="meta">
+    <span>标的：159981 / 159980 / 159985（商品期货 ETF，T+0）</span>
+    <span>样本：24 / 20 / 20 个交易日</span>
+    <span>回测：逐日滚动样本外</span>
+  </div>
+
+  <h2><span class="num">01</span>已完整落地：书里给了公式，我们照抄并验证</h2>
+
+  <table>
+    <tr><th style="width:26%">书里的机制</th><th style="width:12%">出处</th><th style="width:32%">我们的实现</th><th>验证结果</th></tr>
+    <tr>
+      <td class="k"><strong>AS 保留价</strong><br><code>r = s + μ − q·γ·σ²·τ</code></td>
+      <td class="num">5.4.1</td>
+      <td><code>reservation_ticks = mid + mu − g·q</code><br>γ 简化为 <code>0.5×IRA/target</code></td>
+      <td class="ok">成立。仓位偏离目标时报价自动反向偏移，是库存回归的唯一连续机制。</td>
+    </tr>
+    <tr>
+      <td class="k"><strong>半价差</strong><br><code>δ = ½γσ²τ + (1/γ)ln(1+γ/κ)</code></td>
+      <td class="num">5.4.1</td>
+      <td><code>half_spread()</code><br>风险项 + 订单流项分开算</td>
+      <td class="ok">成立。<code>γ→0</code> 时退化成 <code>1/κ</code>，与书里描述一致。</td>
+    </tr>
+    <tr>
+      <td class="k"><strong>Qmax 硬约束</strong><br>到顶只报减仓方向</td>
+      <td class="num">5.4.1</td>
+      <td><code>inventory_gate</code></td>
+      <td class="ok">成立。但实测很少触发——库存到不了 Qmax，因为 <code>target</code> 先起作用。</td>
+    </tr>
+    <tr>
+      <td class="k"><strong>η 挂单量衰减</strong><br><code>q_side = q_max·e^(−η|q−q*|)</code></td>
+      <td class="num">5.4.3</td>
+      <td><code>bid_lots *= exp(−eta·ratio)</code></td>
+      <td class="ok">成立。比价格偏移更平滑，仓位越重加仓方向挂得越小。</td>
+    </tr>
+    <tr>
+      <td class="k"><strong>IRA 旋钮</strong><br>IRA→0 退化成纯网格</td>
+      <td class="num">5.4.3</td>
+      <td><code>ira</code> 参数 0~1</td>
+      <td class="ok">成立。<code>IRA=0</code> 时 g=0，报价贴中价，实测与网格行为一致。</td>
+    </tr>
+    <tr>
+      <td class="k"><strong>目标持仓 q*</strong><br>不是零库存，是目标库存</td>
+      <td class="num">p123</td>
+      <td><code>target_lots</code></td>
+      <td class="part">成立，但标定方式改了（见 03 节）。</td>
+    </tr>
+    <tr>
+      <td class="k"><strong>漂移项 μ</strong><br><code>dS = μdt + σdW</code></td>
+      <td class="num">5.4.2</td>
+      <td>4 特征 ridge 回归 → <code>signal_alpha·signal + trend_beta·momentum</code></td>
+      <td class="part">书里没讲 μ 怎么估，我们用回归替代，IC 0.25 左右。</td>
+    </tr>
+    <tr>
+      <td class="k"><strong>收盘清仓</strong><br>收盘前 5 分钟离场</td>
+      <td class="num">p121</td>
+      <td><code>flatten_minutes</code> + <code>flatten_passive</code></td>
+      <td class="ok">成立，并做了改进（见 04 节）。</td>
+    </tr>
+    <tr>
+      <td class="k"><strong>K − Z 收益拆分</strong></td>
+      <td class="num">5.3</td>
+      <td><code>spread_income</code>（K）+ <code>inventory_pnl</code>（Z）</td>
+      <td class="ok">成立。这个拆分是后面所有归因的基础。</td>
+    </tr>
+    <tr>
+      <td class="k"><strong>逆向选择</strong></td>
+      <td class="num">5.2</td>
+      <td><code>markout</code>：成交后 1/5/20 拍的中价位移</td>
+      <td class="ok">成立。实测 markout ≈ 0，说明未被严重挑单。</td>
+    </tr>
+  </table>
+
+  <h2><span class="num">02</span>没落地：书里有，但我们没做</h2>
+
+  <table>
+    <tr><th style="width:24%">机制</th><th style="width:12%">出处</th><th>为什么不做</th></tr>
+    <tr>
+      <td class="k"><strong>GP 遗传规划</strong></td><td class="num">5.5</td>
+      <td>书里用 GP 搜索报价规则，目标函数带库存惩罚 <code>g(y)=y²</code>。我们的 AS 已经是二次型库存惩罚，再叠一层 GP 边际收益低，且 24 天样本撑不起搜索空间。</td>
+    </tr>
+    <tr>
+      <td class="k"><strong>强化学习</strong></td><td class="num">5.10</td>
+      <td>书里的奖励函数 <code>r_t = ΔPnL − 0.1|q|</code>，仓位超 0.2 给 −0.2。这套需要几十万步样本，我们只有 20 天 × 4,800 拍。硬训会过拟合当天行情。</td>
+    </tr>
+    <tr>
+      <td class="k"><strong>反向概率平仓信号</strong></td><td class="num">5.7</td>
+      <td>书里「反向概率 &gt; 0.6 就平仓」是针对方向策略的。做市不留隔夜仓、尾盘强制清，没有「平仓」这个动作。试过用它触发「停止报价」，全样本 −1.7%（见 05 节）。</td>
+    </tr>
+    <tr>
+      <td class="k"><strong>T−t 时间衰减</strong></td><td class="num">p124</td>
+      <td>书里说越接近收盘价差越小、报价越激进。我们的 <code>g</code> 是常数，没有 τ 项。用「尾盘 90 分钟只减仓」替代，效果比时间衰减更直接。</td>
+    </tr>
+  </table>
+
+  <h2><span class="num">03</span>改了标定逻辑：书里给的锚点在我们这儿不成立</h2>
+
+  <h3>目标持仓 q*：从「拍一个数」到「单笔 × N」</h3>
+  <p>
+    书里的例子是「100 万做 IF，合理持仓 4 手」，属于经验值。我们最初按「市场 5 秒成交量 × 8%」推，
+    得出 159981 的 target = 1,752 手。
+  </p>
+  <p>
+    实测：策略平均只建到 <strong>271 手</strong>（15%），永远「欠仓 1,481 手」，于是持续买入、从不主动卖出——
+    <code>|q|</code> 的自相关高达 0.999，一天零穿越。
+  </p>
+  <div class="callout">
+    <b>根因是 target 和单笔脱钩。</b>1,752 手 ÷ 63 手/笔 = 28 笔才能建满，
+    而策略每天只有 94 笔、买卖交替，净建仓能力撑不起这个目标。
+    改成 <code>target = 单笔 × 2.5</code> 后，欠仓消失，做市年化从 19.1% 提到 58.4%。
+  </div>
+
+  <h3>单笔规模：从「分钟成交量 × 0.3%」到「占盘口 7%」</h3>
+  <p>
+    书里的 Order Amount 只有 η 衰减的相对形式，没给绝对规模。我们最初用「1 分钟成交量 × 0.3%」，
+    159981 算出 66 手，只占盘口 2%。
+  </p>
+  <p>
+    实测发现单笔放大有<strong>超线性效应</strong>：队列折损率 <code>rho = 我的量/(我的量 + 0.6×盘口)</code>，
+    从 66 手到 629 手，rho 从 3.2% 涨到 24.7%，成交笔数反而增加 70%。
+  </p>
+  <p>最终锚定「占对手档挂量 7%」，这个比例直接对应「回测可信度」，比成交量的千分比更有物理意义。</p>
+
+  <h2><span class="num">04</span>在书的基础上加了四样东西</h2>
+
+  <table>
+    <tr><th style="width:26%">机制</th><th>作用与实测</th></tr>
+    <tr>
+      <td class="k"><strong>KM 触价 + Poisson 成交强度</strong></td>
+      <td>书里只讲「报价离中价越远越难成交」，没给函数形式。我们用生存分析估 <code>λ(δ)</code>，
+          让 <code>hold_snapshots</code> 和 <code>reprice_ticks</code> 变成可标定的参数而不是拍脑袋。
+          结果是 <code>hold=10</code>（30 秒）、<code>reprice=0</code>（价格一动就撤）。</td>
+    </tr>
+    <tr>
+      <td class="k"><strong>队列折损率 queue_rho</strong></td>
+      <td>书里说「排队位置重要」，我们给了公式并实测：单笔占盘口 2% 时成交概率 3.2%，
+          占 20% 时 24.7%。这条解释了「为什么放大单笔能超线性提收益」——不是摊薄成本，是抢队列权重。</td>
+    </tr>
+    <tr>
+      <td class="k"><strong>尾盘 90 分钟只减仓</strong></td>
+      <td>书里是「收盘前 5 分钟清仓」。我们改成「收盘前 90 分钟起停止买入、只挂卖单」，
+          清仓成本从 574 元降到 30 元（12 天），三标的合计 +42%。
+          <strong>机制不是清仓更便宜，是切断尾盘趋势下的被动接货。</strong></td>
+    </tr>
+    <tr>
+      <td class="k"><strong>被动清仓 mode</strong></td>
+      <td>书里清仓是「按对手价打掉」。我们加了「挂卖一价等买盘」模式，滑点从 −0.55 tick 变 +0.50 tick，
+          但因为要提前进场、挤占做市窗口，<strong>总账打平（−26 元）</strong>，只作为可选开关保留。</td>
+    </tr>
+  </table>
+
+  <h2><span class="num">05</span>试了但无效：三个看起来合理、实测不成立的做法</h2>
+
+  <table>
+    <tr><th style="width:26%">尝试</th><th style="width:16%">来源</th><th>实测结果</th></tr>
+    <tr>
+      <td class="k"><strong>单边行情防线</strong><br>识别趋势→收紧报价</td>
+      <td class="num">5.2 逆向选择</td>
+      <td>60 拍窗口的趋势识别，单日强趋势有效（11-18 合计 −751→−476），
+          但<strong>全样本 12 天净效果 −1.7%</strong>。防线的收益被「减少成交」的成本抵消。
+          代码已删除。</td>
+    </tr>
+    <tr>
+      <td class="k"><strong>阶梯挂单</strong><br>老单守队列 + 新单跟价</td>
+      <td class="num">非书中内容</td>
+      <td>每边留两单，成交率从 10.3% 升到 17.6%，但单笔净利从 1.61 掉到 0.33，
+          <strong>年化从 19.1% 掉到 2.6%</strong>。旧价单成交即逆向选择。</td>
+    </tr>
+    <tr>
+      <td class="k"><strong>提高挂单频率</strong></td>
+      <td class="num">非书中内容</td>
+      <td>每 3 秒重挂，成交笔数从 1,151 掉到 552。<strong>撤单等于回队尾</strong>，
+          做市的本质是排队，不是抢跑。</td>
+    </tr>
+    <tr>
+      <td class="k"><strong>容忍价格偏离</strong><br><code>reprice_ticks &gt; 0</code></td>
+      <td class="num">非书中内容</td>
+      <td>放到 1 tick，成交率从 6.8% 升到 8.9%，但做市净从 1,854 掉到 1,362。
+          <strong>1 tick 价差下，活得短才赚钱。</strong></td>
+    </tr>
+  </table>
+
+  <div class="callout bad">
+    <b>这四条的共同点：都在试图「提高成交率」，但都牺牲了成交质量。</b>
+    在 1 tick 价差的品种上，成交率和单笔利润是零和的——多成交一笔，就多承担一次逆向选择。
+    这条结论在 2 tick 以上价差的品种上可能反转，但没数据验证。
+  </div>
+
+  <h2><span class="num">06</span>还有一个数字口径的问题</h2>
+
+  <p>
+    <code>target</code> 和 <code>order_value</code> 用全样本日均量算，而回测逐日滚动，构成前视偏差。
+    偏差大小取决于 target 怎么定义。
+  </p>
+
+  <table>
+    <tr><th>target 定义</th><th>全样本</th><th>严格滚动</th><th>偏差</th></tr>
+    <tr><td class="k">成交量 ÷ 240 × 0.08（旧）</td><td class="num">19.1%</td><td class="num">13.3%</td><td class="no">−30%</td></tr>
+    <tr><td class="k">单笔 × 2.5（现用）</td><td class="num">71.5%</td><td class="num">58.4%</td><td class="part">−18%</td></tr>
+  </table>
+
+  <p>
+    旧公式的偏差更大，因为全样本日均量恰好比回测期的滚动均值低 5~14%，固定 target 白捡了便宜。
+    改成「单笔 × N」后两者同步变化，偏差收敛。对外应报严格滚动的 58.4%。
+  </p>
+
+  <h2><span class="num">07</span>最终配置</h2>
+
+  <table>
+    <tr><th>标的</th><th>日成交额</th><th>单笔</th><th>占盘口</th><th>target</th><th>做市年化</th><th>合计（样本期）</th><th>结论</th></tr>
+    <tr><td class="k">159981</td><td class="num">9.54 亿</td><td class="num">225 手</td><td class="num">7.0%</td><td class="num">552 手</td><td class="num"><strong>58.4%</strong></td><td class="num">+9,611</td><td>主力</td></tr>
+    <tr><td class="k">159980</td><td class="num">5.32 亿</td><td class="num">393 手</td><td class="num">7.3%</td><td class="num">1,021 手</td><td class="num">67.9%</td><td class="num">+6,273</td><td>主力</td></tr>
+    <tr><td class="k">159985</td><td class="num">2.06 亿</td><td class="num">90 手</td><td class="num">7.2%</td><td class="num">228 手</td><td class="num">29.7%</td><td class="num">−33</td><td>观察</td></tr>
+  </table>
+
+  <p>
+    全部为严格滚动口径、单笔占对手档 7%、<code>target = 单笔 × 2.5</code>、尾盘 90 分钟只减仓。
+    做市年化是价差收入除以占用资金，不含持仓损益（那部分来自行情，不可复制）。
+  </p>
+
+  <div class="callout ok">
+    <b>一句话总结：书给了报价公式和库存框架，这些是对的；但它的收益假设建立在「盘口厚、价差宽、无手续费压力」上。</b>
+    我们的真实约束是 1 tick 价差 + 2 bp 手续费，所以书里那套「靠报价偏移自然消化库存」失效，
+    必须靠「单笔抢队列权重 + 尾盘强制减仓」这两个书里没写的手段。
+  </div>
+
+  <div class="foot">
+    <div><span>参考：第 5 章做市 / 第 5.2–5.10 节</span><span>回测：逐日滚动样本外</span></div>
+    <div>2026-12-01</div>
+  </div>
+
+</div>
+</body>
+</html>

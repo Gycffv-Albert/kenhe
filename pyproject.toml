@@ -1,30 +1,22 @@
 [project]
-name = "etfmm"
+name = "qmtmm"
 version = "0.3.0"
-description = "面向 MiniQMT 的 ETF 做市运行时"
+description = "MiniQMT L1 做市控制台"
 readme = "README.md"
 requires-python = ">=3.13"
-authors = [{ name = "etfmm" }]
-keywords = ["etf", "market-making", "miniqmt", "quant-trading"]
-classifiers = [
-    "Intended Audience :: Financial and Insurance Industry",
-    "Programming Language :: Python :: 3 :: Only",
-    "Programming Language :: Python :: 3.13",
-    "Topic :: Office/Business :: Financial :: Investment",
-    "Typing :: Typed",
-]
 dependencies = [
     "click>=8.1",
     "numpy>=1.24",
     "pandas>=2.0",
     "pydantic>=2.10",
     "pyyaml>=6.0",
+    "quantstats>=0.0.86",
     "typer>=0.16",
     "xtquant>=250807.1.2",
 ]
 
 [project.scripts]
-etfmm = "etfmm.cli:main"
+qmtmm = "qmtmm.cli:main"
 
 [dependency-groups]
 dev = [
@@ -37,28 +29,36 @@ dev = [
 requires = ["uv_build>=0.13.7,<0.14.0"]
 build-backend = "uv_build"
 
+[tool.uv.build-backend]
+module-name = "qmtmm"
+source-include = [
+    "run.ps1", "run.cmd", "qmt.cmd", "setup.cmd",
+    "requirements.txt", "部署说明.txt", "uv.lock", "tools/*.py",
+    "config/*/settings.example.yaml", "reports/derived_params.json", "docs/*",
+]
+source-exclude = ["**/settings.local.yaml", "**/__pycache__/**", "**/*.pyc"]
+
 [tool.pytest.ini_options]
 minversion = "8.0"
 testpaths = ["tests"]
-addopts = "-q --strict-config --strict-markers"
+addopts = "-q --strict-config --strict-markers --import-mode=importlib"
 
 [tool.ruff]
 target-version = "py313"
 src = ["src", "tests"]
-extend-exclude = [".logs", "runtime_output"]
+extend-exclude = [".logs", ".tmp", "runtime_output"]
 
 [tool.ruff.lint]
 select = ["E4", "E7", "E9", "F", "I", "UP", "B", "SIM", "D"]
-# 中文文档字符串以“。”结尾，不符合 ASCII 标点规则。
 ignore = ["D415"]
 
 [tool.ruff.lint.isort]
-known-first-party = ["etfmm"]
+known-first-party = ["qmtmm", "etfmm", "cbfmm"]
 
 [tool.ruff.lint.pydocstyle]
 convention = "google"
 
 [tool.pyrefly]
 preset = "strict"
-project-includes = ["src/etfmm", "tests"]
+project-includes = ["src", "tests"]
 python-version = "3.13"

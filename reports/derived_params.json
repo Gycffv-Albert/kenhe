@@ -1,0 +1,50 @@
+{
+  "159981": {
+    "ira": 0.7,
+    "target_lots": 50.0,
+    "hold_snapshots": 10,
+    "reprice_ticks": 1,
+    "signal_alpha": 1.0027570787365847,
+    "max_participation": 0.3,
+    "order_value": 3443.0,
+    "eod_reduce_minutes": 0.0,
+    "eod_bid_scale": 0.0,
+    "anchor_mode": "micro"
+  },
+  "159980": {
+    "ira": 0.95,
+    "target_lots": 50.0,
+    "hold_snapshots": 6,
+    "reprice_ticks": 1,
+    "signal_alpha": 0.9884377416148294,
+    "max_participation": 0.3,
+    "order_value": 3795.0,
+    "eod_reduce_minutes": 0.0,
+    "eod_bid_scale": 0.0,
+    "anchor_mode": "micro"
+  },
+  "159985": {
+    "ira": 1.0,
+    "target_lots": 50.0,
+    "hold_snapshots": 8,
+    "reprice_ticks": 1,
+    "signal_alpha": 0.9982726398311725,
+    "max_participation": 0.3,
+    "order_value": 4175.0,
+    "eod_reduce_minutes": 0.0,
+    "eod_bid_scale": 0.0,
+    "anchor_mode": "micro"
+  },
+  "113052": {
+    "ira": 0.5,
+    "target_lots": 5.0,
+    "hold_snapshots": 3,
+    "reprice_ticks": 2,
+    "signal_alpha": 1.2,
+    "max_participation": 0.3,
+    "order_value": 1500.0,
+    "eod_reduce_minutes": 0.0,
+    "eod_bid_scale": 0.0,
+    "min_delta_ticks": 25.0
+  }
+}

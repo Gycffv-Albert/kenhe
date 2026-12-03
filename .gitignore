@@ -1,25 +1,30 @@
 # Python
+.venv/
+venv/
 __pycache__/
 *.py[cod]
 *.egg-info/
-.venv/
-.venv-*/
-venv/
 .pytest_cache/
 .ruff_cache/
+.mypy_cache/
 build/
 dist/
 
-# Runtime artifacts
-runtime_output/
-logs/
-.logs/
+# Local machine and account-specific configuration
+config/**/settings.local.yaml
+config/*.local.*
+.env
+.env.*
+!.env.example
+
+# Generated, temporary, and runtime files
+.tmp/
+data/
+runtime/
 *.log
 
-# Local machine / account specific config
-config/*.local.*
-!config/*.example.*
-
-# Editors
+# Editors and operating-system files
 .vscode/
 .idea/
+.DS_Store
+Thumbs.db

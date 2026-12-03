@@ -1,0 +1,226 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>L1 做市 · 研究发现汇总</title>
+<style>
+  :root{--ink:#1a1f2b;--ink2:#4a5568;--ink3:#7b8794;--line:#e3e8ef;--bg:#fff;--soft:#f7f9fc;
+        --blue:#1d4ed8;--blue-l:#eef3ff;--red:#b91c1c;--red-l:#fef2f2;--green:#0f766e;--green-l:#ecfdf5;
+        --amber:#b45309;--amber-l:#fffbeb;}
+  *{box-sizing:border-box}
+  body{margin:0;background:var(--soft);color:var(--ink);line-height:1.75;
+    font-family:-apple-system,BlinkMacSystemFont,"Segoe UI","Microsoft YaHei","PingFang SC",sans-serif;
+    -webkit-font-smoothing:antialiased}
+  .page{max-width:940px;margin:32px auto;background:var(--bg);padding:54px 58px 46px;border-radius:10px;
+    box-shadow:0 1px 3px rgba(16,24,40,.06),0 8px 24px rgba(16,24,40,.04)}
+  .eyebrow{font-size:12px;letter-spacing:.14em;text-transform:uppercase;color:var(--ink3);font-weight:600;margin-bottom:10px}
+  h1{font-size:29px;margin:0 0 12px;letter-spacing:-.01em;line-height:1.35}
+  .lede{font-size:15.5px;color:var(--ink2);margin:0 0 8px}
+  .meta{font-size:13px;color:var(--ink3);margin-top:14px}
+  .meta span{margin-right:18px}
+  h2{font-size:17px;margin:42px 0 14px;padding-bottom:9px;border-bottom:1px solid var(--line);font-weight:700}
+  h2 .num{color:var(--blue);margin-right:9px;font-variant-numeric:tabular-nums}
+  p{margin:0 0 13px}
+  strong{font-weight:650}
+  table{width:100%;border-collapse:collapse;font-size:13.5px;margin:10px 0 16px}
+  th{text-align:left;font-size:12px;font-weight:600;color:var(--ink3);padding:9px 10px;
+    border-bottom:1px solid var(--line);white-space:nowrap}
+  td{padding:9px 10px;border-bottom:1px solid #f1f3f6;font-variant-numeric:tabular-nums}
+  td.k{color:var(--ink2);font-variant-numeric:normal}
+  tr:last-child td{border-bottom:none}
+  .hi{background:var(--blue-l)}
+  .callout{border-left:3px solid var(--amber);background:var(--amber-l);padding:15px 17px;
+    border-radius:0 6px 6px 0;margin:14px 0;font-size:13.5px;color:var(--ink2)}
+  .callout b{color:var(--amber)}
+  .callout.bad{border-left-color:var(--red);background:var(--red-l)}
+  .callout.bad b{color:var(--red)}
+  .callout.ok{border-left-color:var(--green);background:var(--green-l)}
+  .callout.ok b{color:var(--green)}
+  .callout ul{margin:6px 0 0;padding-left:17px}
+  .callout li{margin-bottom:4px}
+  .kill{display:grid;grid-template-columns:1fr;gap:9px;margin:10px 0}
+  .kill-item{display:flex;gap:11px;font-size:13.5px;padding:11px 13px;border:1px solid var(--line);border-radius:7px}
+  .kill-item .x{color:var(--red);font-weight:700;flex:none}
+  .foot{margin-top:40px;padding-top:16px;border-top:1px solid var(--line);
+    font-size:12px;color:var(--ink3);display:flex;justify-content:space-between;flex-wrap:wrap;gap:8px}
+  @media (max-width:720px){.page{margin:0;border-radius:0;padding:28px 18px}h1{font-size:22px}table{font-size:12.5px}}
+  @media print{body{background:#fff}.page{box-shadow:none;margin:0;max-width:none;padding:0}}
+</style>
+</head>
+<body>
+<div class="page">
+
+  <div class="eyebrow">研究记录 · 2026-12-01</div>
+  <h1>L1 做市策略：一天内推翻又重建的六个结论</h1>
+  <p class="lede">
+    起点是一份 28.7% 年化的汇报，终点是「口径修正后只剩 13.3%」。中间找到两个真实的改进
+    （尾盘减仓、单笔规模），也证伪了五个看起来合理的假设。
+  </p>
+  <div class="meta">
+    <span>标的：159981 / 159980 / 159985</span>
+    <span>样本：24 / 20 / 20 个交易日</span>
+    <span>回测：逐日滚动样本外</span>
+  </div>
+
+  <h2><span class="num">01</span>最重要的发现：一个 100 倍的单位错误</h2>
+
+  <p>
+    QMT 的 tick 数据里，<code>volume</code> 和 <code>bidVol/askVol</code> 的单位是<strong>手</strong>，不是「份」。
+    代码一直按「份」处理，凡是除以 <code>lot</code> 的地方都缩了 100 倍。
+  </p>
+
+  <table>
+    <tr><th>指标</th><th>修正前</th><th>修正后</th><th>日线交叉验证</th></tr>
+    <tr><td class="k">159981 日均成交额</td><td>954 万</td><td class="hi">9.54 亿</td><td>9.63 亿 ✓</td></tr>
+    <tr><td class="k">策略占市场成交额</td><td>25.4%</td><td class="hi">0.13%</td><td>—</td></tr>
+    <tr><td class="k">盘口挂量</td><td>32 手</td><td class="hi">3,196 手</td><td>—</td></tr>
+    <tr><td class="k">做市年化</td><td>28.7%</td><td class="hi">4.6%</td><td>—</td></tr>
+  </table>
+
+  <div class="callout bad">
+    <b>验证方法：</b>日线 <code>amount / (volume × close) = 100.93</code>，确认 1 手 = 100 份。
+    tick 末条 <code>cum_vol = 3,116,077</code> 与日线 3,130,501 同量级，确认 tick 也是手。
+  </div>
+
+  <h2><span class="num">02</span>第二个发现：手续费占了毛利的 77%</h2>
+
+  <p>1 tick 价差在 1.77 元的价格上等于 5.66 个基点，挂买一赚半个 tick 是 2.83 bp。ETF 双边手续费 2 bp，剩下 0.83 bp。</p>
+
+  <table>
+    <tr><th>项目</th><th>数值</th><th>说明</th></tr>
+    <tr><td class="k">1 tick</td><td>5.66 bp</td><td>0.001 / 1.7655</td></tr>
+    <tr><td class="k">半价差收入</td><td>2.83 bp</td><td>挂买一价等成交</td></tr>
+    <tr><td class="k">双边手续费</td><td>2.00 bp</td><td>万分之一 × 2</td></tr>
+    <tr class="hi"><td class="k">净毛利</td><td><strong>0.83 bp</strong></td><td>手续费占 71%</td></tr>
+  </table>
+
+  <p>
+    折算到单笔：63 手 × 172 元 = 1.08 万元，净赚 <strong>1.63 元</strong>。
+    成交 1,000 万元只赚 830 元，任何一笔逆向选择就吃掉。
+  </p>
+
+  <div class="callout">
+    <b>03~05 节记录的是调整过程中的实测，配置与 07 节的最终版不同</b>（那几节用 target=1,752、单笔 1 倍）。
+    它们说明的是机制和因果关系，绝对值以 07 节为准。
+  </div>
+
+  <h2><span class="num">03</span>两个真实有效的改进</h2>
+
+  <p><strong>改进一：尾盘 90 分钟只减仓。</strong>不是等到收盘再砸盘，而是从 13:27 起停止买入，让卖单被市场自然吃掉。</p>
+
+  <table>
+    <tr><th>方案</th><th>清仓成本</th><th>峰值库存</th><th>合计收益</th><th>做市年化</th></tr>
+    <tr><td class="k">原方案（收盘砸盘）</td><td>574 元</td><td>1,887 手</td><td>+3,465</td><td>14.7%</td></tr>
+    <tr class="hi"><td class="k">90 分钟只减仓</td><td>30 元</td><td>1,150 手</td><td>+3,884</td><td>19.1%</td></tr>
+  </table>
+
+  <p>三标的合计从 2,727 提升到 3,877（<strong>+42%</strong>）。机制不是「清仓更便宜」，而是切断了尾盘趋势延续下的被动接货。</p>
+
+  <p><strong>改进二：单笔规模放大。</strong>单笔从 63 手到 190 手（3 倍），做市年化 19.1% → <strong>48.6%</strong>。</p>
+
+  <h2><span class="num">04</span>为什么放大单笔能超线性提升</h2>
+
+  <p>不是规模效应摊薄成本，而是<strong>队列权重的提升</strong>：</p>
+
+  <pre style="background:var(--soft);padding:13px 15px;border-radius:6px;font-size:13px;overflow:auto;margin:10px 0">
+rho = 我的量 / (我的量 + 0.6 × 盘口量)
+
+单笔  63 手：rho = 63 / (63 + 1,918)  = 3.2%
+单笔 629 手：rho = 629 / (629 + 1,918) = 24.7%   ← 7.7 倍</pre>
+
+  <p>单笔 10 倍时，做市净涨 15.1 倍 = 笔数 1.7 倍 × 单笔净利 8.9 倍。</p>
+
+  <div class="callout">
+    <b>安全边界：单笔不超过盘口的 5%。</b>
+    超过 10% 时，你自己的挂单已经是买一档的两成，回测里「3,196 手盘口」的假设失效。
+  </div>
+
+  <h2><span class="num">05</span>五个被证伪的假设</h2>
+
+  <div class="kill">
+    <div class="kill-item"><span class="x">✕</span><div><strong>挂单频率越高，成交越多</strong><br>实测：每 3 秒重挂一次，成交笔数从 1,151 掉到 552。重挂等于回队尾，成交率只有 0.5%。做市的本质是排队，不是抢跑。</div></div>
+    <div class="kill-item"><span class="x">✕</span><div><strong>阶梯挂单能兼顾队列位置和跟价</strong><br>实测：老单不撤，成交率从 10.3% 升到 17.6%，但单笔净利从 1.61 掉到 0.33，年化从 19.1% 掉到 2.6%。旧价单成交即逆向选择。</div></div>
+    <div class="kill-item"><span class="x">✕</span><div><strong>识别单边行情并收紧报价能减少亏损</strong><br>实测：60 拍窗口的趋势识别，单日强趋势有效（-751→-476），但全样本 12 天净效果 -1.7%。防线的收益被「减少成交」的成本抵消。</div></div>
+    <div class="kill-item"><span class="x">✕</span><div><strong>持仓风险可以靠管理消除</strong><br>实测：库存大小与持仓损益的相关系数只有 +0.09。11-05 库存 590 手却赚 543，11-19 库存 125 手却亏 554。持仓损益取决于价格路径，不是库存大小。</div></div>
+    <div class="kill-item"><span class="x">✕</span><div><strong>159985 盘口太薄做不了</strong><br>实测：它的对手档挂量中位数是 1,257 手，不是之前误算的 12.6 手。它做市收入低是因为单笔金额小（2,462 元），不是挂不上量。</div></div>
+  </div>
+
+  <h2><span class="num">06</span>口径偏差：从 30% 收敛到 18%</h2>
+
+  <p>
+    <code>target_lots</code> 和 <code>order_value</code> 是用<strong>全样本</strong>日均成交量算的，而回测是逐日滚动的，
+    这构成前视偏差。偏差有多大，取决于 target 怎么定义。
+  </p>
+
+  <table>
+    <tr><th>target 定义方式</th><th>全样本标定</th><th>严格滚动标定</th><th>偏差</th><th>偏差来源</th></tr>
+    <tr><td class="k">成交量 ÷ 240 × 0.08</td><td>19.1%</td><td>13.3%</td><td>−30%</td><td>全样本日均量偏低，target 白捡便宜</td></tr>
+    <tr class="hi"><td class="k">单笔 × 2.5（当前）</td><td>71.5%</td><td>58.4%</td><td>−18%</td><td>target 与实际下单同步变化</td></tr>
+  </table>
+
+  <p>
+    旧公式的 30% 偏差被高估了：全样本日均成交量恰好比回测期的滚动均值低 5~14%，一个固定不变的 target
+    反而「猜中」了偏低的实际成交量。改成 <code>target = 单笔 × N</code> 后，两者同步变化，偏差收敛到 18%。
+  </p>
+
+  <div class="callout ok">
+    <b>结论：口径问题不再致命，但对外必须用严格滚动的数字。</b>
+    159981 的诚实值是 <strong>58.4%</strong>（占用 31.9 万、占市场 0.43%），不是 71.5%。
+    159980 两种口径几乎一致（28.8% vs 30.1%），不受影响。
+  </div>
+
+  <h2><span class="num">07</span>最终配置：三标的单笔统一到占盘口 7%</h2>
+
+  <p>
+    单笔规模不再按「分钟成交量 × 系数」推，而是直接锚定<strong>对手档挂量的 7%</strong>；
+    <code>target = 单笔 × 2.5</code>；尾盘 90 分钟只减仓。下表为严格滚动标定。
+  </p>
+
+  <table>
+    <tr><th>标的</th><th>日成交额</th><th>单笔</th><th>占盘口</th><th>target</th><th>做市年化</th><th>占市场</th><th>合计（样本期）</th><th>结论</th></tr>
+    <tr class="hi"><td class="k">159981</td><td>9.54 亿</td><td>225 手</td><td>7.0%</td><td>552 手</td><td>58.4%</td><td>0.43%</td><td>+9,611</td><td>主力</td></tr>
+    <tr class="hi"><td class="k">159980</td><td>5.32 亿</td><td>393 手</td><td>7.3%</td><td>1,021 手</td><td><strong>67.9%</strong></td><td>1.66%</td><td>+6,273</td><td>主力</td></tr>
+    <tr><td class="k">159985</td><td>2.06 亿</td><td>90 手</td><td>7.2%</td><td>228 手</td><td>29.7%</td><td>0.79%</td><td>−33</td><td>观察</td></tr>
+  </table>
+
+  <p>
+    单笔统一到 7% 后，<strong>159980 反超 159981</strong>（67.9% vs 58.4%）。原因是它的盘口最厚（5,393 手），
+    7% 对应 378 手，可承接的成交量是 159981 的 1.7 倍；而 159981 的盘口只有 3,196 手，7% 只有 225 手。
+  </p>
+
+  <table>
+    <tr><th>对比项</th><th>159981</th><th>159980</th></tr>
+    <tr><td class="k">盘口挂量</td><td>3,196 手</td><td>5,393 手</td></tr>
+    <tr><td class="k">7% 对应单笔</td><td>225 手</td><td>378 手</td></tr>
+    <tr><td class="k">做市年化</td><td>58.4%</td><td>67.9%</td></tr>
+    <tr><td class="k">占市场成交额</td><td>0.43%</td><td class="hi">1.66%</td></tr>
+    <tr><td class="k">占用资金</td><td>31.9 万</td><td>57.0 万</td></tr>
+  </table>
+
+  <div class="callout">
+    <b>159980 的高年化是有代价的：占市场 1.66%，是 159981 的 3.9 倍。</b>
+    占市场越高，回测的成交假设越乐观（自己成为盘口的一部分）。159981 的 0.43% 更可信，
+    159980 的 1.66% 需要实盘验证后再加仓。
+  </div>
+
+  <div class="callout ok">
+    <b>对外报「做市年化」，不报「合计年化」。</b>
+    159981 58.4%、159980 67.9%、159985 29.7%，都是价差收入除以占用资金。
+    合计收益里还含持仓损益（159981 +2,500、159980 −3,260、159985 −1,527），那部分是行情给的，不可复制。
+  </div>
+
+  <h2><span class="num">08</span>下一步只有三条路</h2>
+
+  <p><strong>一、谈返佣。</strong>手续费占毛利 71%，谈到 1 bp 净边际翻 2.3 倍。这是唯一不改代码就能质变的路径。</p>
+  <p><strong>二、换品种。</strong>找价差 ≥2 tick 的标的，半价差收入从 2.83 bp 到 5.66 bp，扣费后剩 3.66 bp。</p>
+  <p><strong>三、接受低年化靠规模。</strong>把系统定位成 13~20% 的低风险策略，靠多品种铺量，重设考核口径。</p>
+
+  <div class="foot">
+    <div><span>样本外逐日滚动</span><span>费率 ETF 万分之一</span><span>数据已与日线核对</span></div>
+    <div>2026-12-01</div>
+  </div>
+
+</div>
+</body>
+</html>

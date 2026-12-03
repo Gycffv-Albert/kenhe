@@ -1,8 +1,0 @@
-# 复制为 settings.local.yaml 后填写当前机器的专用参数。
-
-qmt:
-  ip: 127.0.0.1
-  port: 58610
-  path: E:\zx_qmt\中信证券QMT交易终端_pc1\userdata_mini
-  stock_account: "资金账号"
-  futures_account: ""

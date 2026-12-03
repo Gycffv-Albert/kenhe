@@ -1,0 +1,29 @@
+﻿MiniQMT 做市控制台部署说明
+
+本机已经配置的 PowerShell 快捷命令
+当前电脑的 run 函数使用桌面 qmtmm\qmtmm-v1。直接执行 run 159980 会启动实盘并向 MiniQMT 提交真实委托。run 159980 --help 可以先查看用法，run 159980 status 读取本地运行状态。两个命令都适用于已配置的 159981 和 159985。
+
+独立部署这个目录
+1. 准备 Python 3.13 和 MiniQMT。在此目录运行 .\setup.cmd。已安装 uv 时按 uv.lock 安装，其他情况用 Python 建立 .venv，并按 requirements.txt 安装。
+2. 将 config\159980\settings.example.yaml 复制为 config\159980\settings.local.yaml，填写自己的 qmt.path、qmt.stock_account、qmt.ip 和 qmt.port。路径填写 MiniQMT 的 userdata_mini。另两个标的使用各自的同名文件。
+3. 在本机行情服务可用时，用 .\qmt.cmd fetch 159980 20 准备历史 Tick。标定读取 data\159980\ticks，运行参数读取 reports\derived_params.json。
+4. 用 .\run.ps1 159980 check 自检连接。probe 可查看生成的买卖报价。
+5. 用 .\run.ps1 159980 启动此目录的实盘，或在 CMD 中执行 run.cmd 159980。独立部署包中的本机配置和历史行情由部署人准备。
+
+PowerShell 命令
+  .\run.ps1 159980                  实盘启动
+  .\run.ps1 159980 check            自检连接
+  .\run.ps1 159980 probe --rounds 5 查看 5 拍报价
+  .\run.ps1 159980 status           查看状态
+  .\run.ps1 159980 log --tail 40    查看最近 40 行日志
+  .\run.ps1 159980 stop             发送停止请求
+  .\run.ps1 159980 panic            紧急撤单并提交清仓卖单
+  .\run.ps1 --help                  查看帮助
+
+PowerShell 统一用 run.ps1。qmt.cmd 提供安装、取数、参数推导和生成报告，也可运行相同的控制台模式。qmt.cmd live 启动实盘。
+
+停止与日志
+Ctrl+C 和 stop 都会触发撤单退出，并保留账户中的现有持仓。14:57 后的收盘清仓仍按启动配置执行；需要连收盘清仓也关闭时，用 .\run.ps1 159980 live --no-flatten 启动。panic 会停止该账户和标的的策略报价，确认旧委托已撤后提交清仓限价单。
+实盘启动后，当前标的收到的成交会逐笔显示在终端，并写入 run.log。同一委托分批成交时，每笔单独记录。按 Ctrl+C 退出时，柜台对账成功后，终端和 run.log 的最后一行显示盈利金额。
+同一账户和标的只允许一个交易进程。紧急停止由持有交易锁的进程处理，确认旧单到终态后才提交清仓委托。手工退出只撤单、不卖出持仓；退出时以柜台的当日成交和持仓市值对账，无法确认时显示“盈利 暂无法核实”。
+运行状态、日志和停止标记按标的存到 runtime\live\<代码>\。终端、日志和状态文件使用 UTF-8。用 run.ps1 的 log 命令或用 PowerShell 的 Get-Content -Encoding UTF8 读取 run.log。

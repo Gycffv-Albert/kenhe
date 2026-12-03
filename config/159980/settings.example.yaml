@@ -1,0 +1,7 @@
+# 复制为 settings.local.yaml 后填写本机参数。切勿外发。
+qmt:
+  ip: 127.0.0.1
+  port: 58610
+  path: D:\QMT\userdata_mini
+  stock_account: "你的资金账号"
+  futures_account: ""

@@ -1,0 +1,277 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>ETF 做市策略 · 结论汇报</title>
+<style>
+  :root{
+    --ink:#1a1f2b; --ink2:#4a5568; --ink3:#7b8794;
+    --line:#e3e8ef; --bg:#ffffff; --soft:#f7f9fc;
+    --blue:#1d4ed8; --blue-l:#eef3ff;
+    --warn:#b45309; --warn-l:#fffbeb;
+    --ok:#0f766e; --ok-l:#ecfdf5;
+    --red:#b91c1c; --red-l:#fef2f2;
+    --gray-l:#f1f3f6;
+  }
+  *{box-sizing:border-box}
+  body{
+    margin:0; background:var(--soft); color:var(--ink);
+    font-family:-apple-system,BlinkMacSystemFont,"Segoe UI","Microsoft YaHei","PingFang SC",sans-serif;
+    line-height:1.75; -webkit-font-smoothing:antialiased;
+  }
+  .page{
+    max-width:900px; margin:32px auto; background:var(--bg);
+    padding:56px 60px 48px; border-radius:10px;
+    box-shadow:0 1px 3px rgba(16,24,40,.06),0 8px 24px rgba(16,24,40,.04);
+  }
+  .eyebrow{
+    font-size:12px; letter-spacing:.14em; text-transform:uppercase;
+    color:var(--ink3); font-weight:600; margin-bottom:10px;
+  }
+  h1{ font-size:29px; line-height:1.35; margin:0 0 14px; font-weight:700; letter-spacing:-.01em; }
+  .lede{ font-size:16px; color:var(--ink2); margin:0 0 8px; }
+  .meta{ font-size:13px; color:var(--ink3); margin-top:14px; }
+  .meta span{ margin-right:18px; }
+
+  h2{
+    font-size:17px; margin:44px 0 16px; padding-bottom:9px;
+    border-bottom:1px solid var(--line); font-weight:700;
+  }
+  h2 .num{ color:var(--blue); margin-right:9px; font-variant-numeric:tabular-nums; }
+  p{ margin:0 0 14px; }
+  strong{ font-weight:650; }
+
+  .cards{ display:grid; grid-template-columns:repeat(3,1fr); gap:14px; margin:26px 0 8px; }
+  .card{
+    border:1px solid var(--line); border-radius:8px; padding:18px 16px;
+    background:var(--bg); position:relative;
+  }
+  .card .label{ font-size:12px; color:var(--ink3); margin-bottom:6px; }
+  .card .value{ font-size:27px; font-weight:700; letter-spacing:-.02em; font-variant-numeric:tabular-nums; }
+  .card .value small{ font-size:14px; font-weight:600; color:var(--ink2); margin-left:2px; }
+  .card .note{ font-size:12px; color:var(--ink3); margin-top:4px; }
+  .card.primary{ border-color:#c7d7fe; background:var(--blue-l); }
+  .card.primary .value{ color:var(--blue); }
+  .card.stop{ border-color:#fecaca; background:var(--red-l); }
+  .card.stop .value{ color:var(--red); }
+
+  table{ width:100%; border-collapse:collapse; font-size:14px; margin:8px 0 18px; }
+  th{
+    text-align:left; font-size:12px; font-weight:600; color:var(--ink3);
+    padding:10px 11px; border-bottom:1px solid var(--line); white-space:nowrap;
+  }
+  td{ padding:12px 11px; border-bottom:1px solid var(--line); font-variant-numeric:tabular-nums; }
+  td.name{ font-weight:650; }
+  td.sub{ font-size:12px; color:var(--ink3); font-variant-numeric:normal; }
+  .tag{ display:inline-block; padding:3px 10px; border-radius:20px; font-size:12px; font-weight:650; white-space:nowrap; }
+  .tag.no{ background:var(--red-l); color:var(--red); border:1px solid #fecaca; }
+  .num-strong{ font-weight:700; }
+  tr.dim td{ color:var(--ink3); }
+  .neg{ color:var(--red); }
+
+  ol.points{ margin:10px 0 0; padding-left:0; list-style:none; counter-reset:pt; }
+  ol.points li{ counter-increment:pt; position:relative; padding-left:34px; margin-bottom:16px; }
+  ol.points li::before{
+    content:counter(pt); position:absolute; left:0; top:3px;
+    width:22px; height:22px; border-radius:50%;
+    background:var(--blue-l); color:var(--blue);
+    font-size:12px; font-weight:700; display:grid; place-items:center;
+  }
+  ol.points li b{ display:block; margin-bottom:2px; }
+  ol.points li span{ color:var(--ink2); }
+
+  .callout{
+    border-left:3px solid var(--warn); background:var(--warn-l);
+    padding:16px 18px; border-radius:0 6px 6px 0; margin:16px 0; font-size:14px;
+  }
+  .callout b{ color:var(--warn); }
+  .callout ul{ margin:8px 0 0; padding-left:18px; }
+  .callout li{ margin-bottom:6px; color:var(--ink2); }
+  .callout.ok{ border-left-color:var(--ok); background:var(--ok-l); }
+  .callout.ok b{ color:var(--ok); }
+  .callout.bad{ border-left-color:var(--red); background:var(--red-l); }
+  .callout.bad b{ color:var(--red); }
+
+  .foot{
+    margin-top:44px; padding-top:18px; border-top:1px solid var(--line);
+    font-size:12px; color:var(--ink3); display:flex; justify-content:space-between; flex-wrap:wrap; gap:8px;
+  }
+  .foot span{ margin-right:16px; }
+
+  @media (max-width:720px){
+    .page{ margin:0; border-radius:0; padding:32px 22px; }
+    .cards{ grid-template-columns:1fr; }
+    h1{ font-size:23px; }
+    table{ font-size:13px; }
+    th,td{ padding:9px 6px; }
+  }
+  @media print{
+    body{ background:#fff; }
+    .page{ box-shadow:none; margin:0; max-width:none; padding:0; }
+    h2{ break-after:avoid; }
+    table, .callout, .cards{ break-inside:avoid; }
+  }
+</style>
+</head>
+<body>
+<div class="page">
+
+  <div class="eyebrow">策略汇报 · 2026-12-01</div>
+  <h1>ETF 做市策略：三个标的的样本外验证结论</h1>
+  <p class="lede">
+    结论先说：<strong>三个标的的做市收益都达不到 20% 门槛，暂不上线。</strong>
+    做市价差本身是正的，但 1 tick 的盘口太薄，扣掉手续费后只剩不到半个基点。
+  </p>
+  <div class="meta">
+    <span>回测口径：样本外滚动</span>
+    <span>数据区间：2026-10-19 至 11-27</span>
+    <span>数据源：五档 tick，已与日线交叉核对</span>
+  </div>
+
+  <h2><span class="num">01</span>核心结论</h2>
+
+  <div class="cards">
+    <div class="card stop">
+      <div class="label">159981 做市年化</div>
+      <div class="value">14.7<small>%</small></div>
+      <div class="note">全档最高，仍未达 20% 门槛</div>
+    </div>
+    <div class="card">
+      <div class="label">三标的做市净合计</div>
+      <div class="value">3,070<small>元</small></div>
+      <div class="note">24 / 20 个交易日累计</div>
+    </div>
+    <div class="card primary">
+      <div class="label">占市场成交额</div>
+      <div class="value">0.13<small>%</small></div>
+      <div class="note">容量不是瓶颈，收益率才是</div>
+    </div>
+  </div>
+
+  <table>
+    <thead>
+      <tr>
+        <th>标的</th>
+        <th>日均成交额</th>
+        <th>资金占用</th>
+        <th>做市净</th>
+        <th>持仓</th>
+        <th>合计</th>
+        <th>做市年化</th>
+        <th>占市场</th>
+        <th>结论</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td class="name">159981<div class="sub">能化 ETF</div></td>
+        <td>9.54 亿</td>
+        <td>34.7 万</td>
+        <td>+2,292</td>
+        <td>+1,174</td>
+        <td class="num-strong">+3,465</td>
+        <td class="num-strong">14.7%</td>
+        <td>0.13%</td>
+        <td><span class="tag no">不做</span></td>
+      </tr>
+      <tr>
+        <td class="name">159980<div class="sub">有色 ETF</div></td>
+        <td>5.32 亿</td>
+        <td>15.1 万</td>
+        <td>+632</td>
+        <td class="neg">-465</td>
+        <td>+167</td>
+        <td>13.9%</td>
+        <td>0.12%</td>
+        <td><span class="tag no">不做</span></td>
+      </tr>
+      <tr class="dim">
+        <td class="name">159985<div class="sub">豆粕 ETF</div></td>
+        <td>2.06 亿</td>
+        <td>7.2 万</td>
+        <td>+146</td>
+        <td class="neg">-1,051</td>
+        <td class="neg">-905</td>
+        <td>6.5%</td>
+        <td>0.08%</td>
+        <td><span class="tag no">不做</span></td>
+      </tr>
+    </tbody>
+  </table>
+
+  <p style="font-size:13px;color:var(--ink3);margin-top:-6px">
+    做市年化 = 价差净收入 ÷ 资金占用，按交易日折算；占市场 = 策略成交额 ÷ 该标的同期市场成交额。
+    表中取各标的<strong>做市年化最高</strong>的一档。相邻档位差异在 1 个百分点内属抽样噪声，不代表存在最优 IRA。
+  </p>
+
+  <h2><span class="num">02</span>为什么做不到 20%</h2>
+
+  <ol class="points">
+    <li>
+      <b>1 tick 的价差，扣完手续费只剩不到半个基点。</b>
+      <span>三个标的的盘口价差中位数都是 1.0 tick。以 159981 中价 1.7655 计，1 tick 相当于 5.66 个基点，挂在买一价赚半个 tick 是 2.83 个基点。ETF 双边手续费 2 个基点，做市毛利只剩 0.83 个基点——成交 1,000 万元只赚 830 元，折算到单笔 63 手就是 1.6 元，任何一笔逆向选择就吃掉。这是品种属性，不是参数问题。</span>
+    </li>
+    <li>
+      <b>成交率不算低，但每笔只赚一块六。</b>
+      <span>12 个交易日挂了 11,164 次单，成交 1,405 笔，成交率 12.6%，每挂十次能成交一次以上——被动做市里这不算差。但每笔中位 63 手、约 1.08 万元，半价差收 3.07 元、手续费扣 2.17 元，实测净利 1.63 元。把单笔放大到 1,919 手吃掉半档，成交额上去了，价差被逆向选择吃掉，净收入几乎不变。</span>
+    </li>
+    <li>
+      <b>容量不是限制，收益率才是。</b>
+      <span>策略只占市场成交额的 0.13%，理论上还有几百倍空间。但放大规模会等比例放大占用与收益，年化收益率不变。问题不在能做多大，在于每个基点太薄。</span>
+    </li>
+  </ol>
+
+  <h2><span class="num">03</span>一个必须说明的修正</h2>
+
+  <div class="callout bad">
+    <b>此前版本的 28.7% 年化是错的，已作废。</b>
+    <ul>
+      <li>早期实现把 tick 数据的成交量字段当成"份"，而 QMT 实际给的是"手"（1 手 = 100 份）。凡是用到该字段的地方都少算了 100 倍。</li>
+      <li>后果是盘口挂量被当成 32 手（实际 3,200 手），模型以为单笔能吃下盘口 30%，成交概率被高估约 50 倍。</li>
+      <li>修正后 159981 的做市年化从 28.7% 降到 14.7%（最高档）；日均成交额从 954 万修正为 9.54 亿，与 xtquant 日线（9.63 亿）一致。</li>
+    </ul>
+  </div>
+
+  <div class="callout">
+    <b>持仓端这次是净亏损。</b>
+    <ul>
+      <li>159981 持仓 +1,174，159980 亏 465，159985 亏 1,051，三个标的合计 <strong>-342</strong>。</li>
+      <li>做市净合计 +3,070，扣掉持仓后合计 +2,727；159981 与 159980 为正，159985 为负。</li>
+      <li>持仓损益来自承担库存风险，方向随机、不可复制。做市才是这门生意的手艺，而它的上限是 14.7%（159981）、13.9%（159980）、6.5%（159985）。</li>
+    </ul>
+  </div>
+
+  <h2><span class="num">04</span>风险与限制</h2>
+
+  <div class="callout">
+    <ul>
+      <li><strong>样本偏短。</strong>159981 有 24 个交易日，另外两个各 20 天，只覆盖一种波动环境。</li>
+      <li><strong>20% 门槛对 1 tick 价差品种明显偏高。</strong>行业里 ETF 做市年化普遍在 5%~15%，靠规模而非单笔价差。按 15% 门槛，159981 高 IRA 档（14.7%）接近够线。</li>
+      <li><strong>实盘通道只验证了连通性。</strong>行情、账户、下单接口均已打通，尚未在连续竞价时段实跑。</li>
+    </ul>
+  </div>
+
+  <h2><span class="num">05</span>建议</h2>
+
+  <p>
+    <strong>短期：不投入实盘。</strong>按 20% 门槛，三个标的都不满足，继续上线只会消耗人力和系统成本。
+  </p>
+  <p>
+    <strong>中期：换品种。</strong>价差中位数 ≥2 tick 的品种，半价差收益从 2.83 翻到 5.66 个基点，扣掉 2 个基点手续费后剩 3.66 个基点，是现在的 4.4 倍。筛选条件：日均成交额 1 亿以上、买一挂量 500 手以上、价差 ≥2 tick。
+  </p>
+  <p>
+    <strong>或者接受现实：</strong>把这套系统定位成 5%~15% 年化的低风险策略，靠多品种铺规模，而不是追求单品种高年化。这条路线需要重新设定考核口径。
+  </p>
+
+  <div class="foot">
+    <div>
+      <span>策略：L1 五档做市（Avellaneda-Stoikov 变体）</span>
+      <span>回测：逐日滚动重标定，样本外</span>
+    </div>
+    <div>2026-12-01</div>
+  </div>
+
+</div>
+</body>
+</html>

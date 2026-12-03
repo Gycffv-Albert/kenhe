@@ -1,0 +1,8 @@
+numpy>=1.24
+pandas>=2.0
+pyyaml>=6.0
+pydantic>=2.10
+click>=8.1
+typer>=0.16
+xtquant>=250807.1.2
+quantstats>=0.0.86
